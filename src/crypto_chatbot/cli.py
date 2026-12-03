@@ -1565,6 +1565,37 @@ def _run_ingest_gate_history(
             await ingestor.close()
 
         parquet_cov: list[dict[str, Any]] = []
+        if processed_dir is not None:
+            from crypto_chatbot.market_data.gate_archive import GateArchiveManager
+
+            archive_mgr = GateArchiveManager(
+                raw_dir=data_dir,
+                processed_dir=processed_dir,
+                multipliers=multipliers,
+            )
+            try:
+                parquet_summary = archive_mgr.convert_existing_raw(
+                    symbols=symbols,
+                    from_ym=from_ym,
+                    to_ym=to_ym,
+                    datasets=validated_datasets,
+                    validate_contiguity=validate_contiguity,
+                )
+            finally:
+                await archive_mgr.close()
+            parquet_cov = [
+                {
+                    "dataset": item.dataset,
+                    "contract": item.contract,
+                    "yyyymm": item.yyyymm,
+                    "status": item.status,
+                    "row_count": item.row_count,
+                    "output_path": item.output_path,
+                    "contiguity_ok": item.contiguity_ok,
+                }
+                for item in parquet_summary.conversions
+                if item.status != "missing_raw"
+            ]
 
         return {
             "files_processed": summary.files_processed,
@@ -2077,6 +2108,48 @@ def _run_record_gate_ws(
     except Exception as exc:
         print(f"Gate WS recorder failed: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _run_gate_snapshot(
+    *,
+    root_dir: Path,
+    include_tickers: bool,
+    as_json: bool,
+) -> int:
+    """Capture daily point-in-time Gate USDT-M contract metadata snapshot (N-02)."""
+    from crypto_chatbot.market_data.gate_rest import GateRestClient
+
+    async def _run() -> dict[str, Any]:
+        client = GateRestClient()
+        try:
+            out_path, snaps = await client.capture_daily_contract_snapshot(
+                root_dir=root_dir,
+                include_tickers=include_tickers,
+            )
+        finally:
+            await client.close()
+        delisting_count = sum(1 for s in snaps if s.in_delisting)
+        return {
+            "output_path": str(out_path),
+            "contracts_count": len(snaps),
+            "in_delisting_count": delisting_count,
+            "snapshot_time": snaps[0].snapshot_time.isoformat() if snaps else None,
+        }
+
+    try:
+        payload = asyncio.run(_run())
+    except Exception as exc:
+        print(f"Gate contract snapshot failed: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"gate-snapshot: contracts={payload['contracts_count']} "
+            f"(in_delisting={payload['in_delisting_count']}) -> {payload['output_path']}"
+        )
     return 0
 
 
@@ -2703,6 +2776,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Override Telegram chat_id for dead-man alerts (defaults to first allowlisted user).",
     )
 
+    snapshot_parser = subcommands.add_parser(
+        "gate-snapshot",
+        help="Capture daily point-in-time Gate USDT-M contract snapshot (N-02).",
+    )
+    snapshot_parser.add_argument(
+        "--root-dir",
+        type=Path,
+        default=Path("data/raw/gate"),
+        help="Root directory where contract_snapshots/YYYY-MM-DD.parquet is stored.",
+    )
+    snapshot_parser.add_argument(
+        "--no-tickers",
+        action="store_true",
+        help="Skip joining 24h quote volume from /futures/usdt/tickers.",
+    )
+    snapshot_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print JSON summary.",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "check-config":
         return _check_config()
@@ -2859,6 +2953,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             deadman_timeout_sec=args.deadman_timeout,
             enable_contract_stats=not args.no_contract_stats,
             chat_id=args.chat_id,
+        )
+    if args.command == "gate-snapshot":
+        return _run_gate_snapshot(
+            root_dir=args.root_dir,
+            include_tickers=not args.no_tickers,
+            as_json=args.json,
         )
 
     return 2

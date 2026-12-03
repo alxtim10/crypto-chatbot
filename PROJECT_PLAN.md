@@ -23,7 +23,7 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 | ID | Task | Status |
 |---|---|---|
 | N-01 | Gate WebSocket 24/7 recorder on VPS (`trades`, `obu` 20-level, `book_ticker`, `public_liquidates`, `contract_stats`), auto-reconnect, book resync, Telegram dead-man alert | Done (`market_data/gate_ws.py`, CLI `record-gate-ws`) |
-| N-02 | Complete `market_data/gate_archive.py` + `market_data/gate_rest.py` (reusing existing Gate adapters): daily contract snapshots, funding, MMR tiers, 1m data | Not started |
+| N-02 | Complete `market_data/gate_archive.py` + `market_data/gate_rest.py` (reusing existing Gate adapters): daily contract snapshots, funding, MMR tiers, 1m data | Done (`market_data/gate_archive.py`, `market_data/gate_rest.py`, CLI `gate-snapshot` & `ingest-gate-history` Parquet conversion) |
 
 ### Wave 2 — Statistics & Engine Bug Fixes (PRD v1.7 §11)
 
