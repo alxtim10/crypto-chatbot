@@ -65,6 +65,7 @@ from crypto_chatbot.ml.meta_labels import (
 )
 from crypto_chatbot.ml.shadow import compute_shadow_monitoring_report
 from crypto_chatbot.ml.trials import (
+    SR_UNKNOWN_FLAG,
     JsonlTrialRegistry,
     PostgresTrialRegistry,
     TrialRecord,
@@ -820,6 +821,28 @@ def _run_ml_experiment(
                 timeframe=timeframe,
             )
             meta_res = run_meta_labeling_experiment(meta_ds)
+            _record_cli_trial(
+                TrialRecord.create(
+                    family="meta_labeling",
+                    variant_params={
+                        "symbol": mapping.canonical_symbol,
+                        "timeframe": timeframe.value,
+                        "model_version": meta_res.model_version,
+                        "target": "meta",
+                    },
+                    data_window=(
+                        f"{batch.candles[0].open_time.strftime('%Y-%m-%d')}.."
+                        f"{batch.candles[-1].close_time.strftime('%Y-%m-%d')}"
+                    ),
+                    symbols=(mapping.canonical_symbol,),
+                    timeframe=timeframe.value,
+                    obs_frequency="per_trade",
+                    sr_per_obs=None,
+                    n_obs=meta_res.filled_events_count,
+                    status="accepted" if meta_res.promoted else "rejected",
+                    flags=(SR_UNKNOWN_FLAG,),
+                ),
+            )
             if as_json:
                 print(meta_res.model_dump_json(indent=2))
             else:
@@ -863,6 +886,8 @@ def _run_ml_experiment(
                 obs_frequency=config.timeframe.value,
                 sr_per_obs=None,
                 n_obs=report.oof_summary.sample_count,
+                status="accepted" if report.accepted else "rejected",
+                flags=(SR_UNKNOWN_FLAG,),
             ),
             engine=engine,
         )
@@ -1261,6 +1286,7 @@ def _run_backtest(
                 obs_frequency="per_trade",
                 sr_per_obs=report.sharpe_per_trade,
                 n_obs=report.executed_trades,
+                flags=(SR_UNKNOWN_FLAG,) if report.sharpe_per_trade is None else (),
             ),
         )
         if log_jsonl is not None:

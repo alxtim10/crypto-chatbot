@@ -109,7 +109,7 @@ class BacktestConfig(BaseModel):
     bootstrap_seed: int = 42
     include_long: bool = True
     include_short: bool = True
-    require_ema200: bool = False
+    require_ema200: bool = True
     book_name: str = "always_on"
     flat_boundary: RoundBoundaryMode = RoundBoundaryMode.NONE
     record_decision_log: bool = True
@@ -1309,17 +1309,20 @@ def send_round_events_webhook(
 
 def render_backtest_report(report: BacktestReport) -> str:
     """Render a deterministic Indonesian backtest report for CLI output."""
+    eval_start = report.eval_start or report.start_time
+    eval_end = report.eval_end or report.end_time
+    eval_bars = report.eval_bars if report.eval_bars is not None else report.evaluated_bars
     lines = [
         "=====================================================================",
         "        BACKTEST DETERMINISTIK SETUP FUTURES (REPLAY HISTORIS)       ",
         "=====================================================================",
         f"Simbol: {report.symbol} ({report.timeframe.value}) | Sumber: {report.source}",
         (
-            f"Periode Evaluasi: {report.start_time.strftime('%Y-%m-%d %H:%M UTC')} s/d "
-            f"{report.end_time.strftime('%Y-%m-%d %H:%M UTC')}"
+            f"Periode Evaluasi: {eval_start.strftime('%Y-%m-%d %H:%M UTC')} s/d "
+            f"{eval_end.strftime('%Y-%m-%d %H:%M UTC')} (eval_bars={eval_bars})"
         ),
         (
-            f"Total Candle: {report.total_bars} | Bar Dievaluasi: {report.evaluated_bars} "
+            f"Total Candle: {report.total_bars} | Bar Dievaluasi: {eval_bars} "
             f"(WAIT: {report.wait_signals}, READY: {report.ready_signals}, "
             f"Tidak Tersentuh: {report.untriggered_signals})"
         ),

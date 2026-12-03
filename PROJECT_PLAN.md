@@ -29,7 +29,7 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 
 | ID | Task | Status |
 |---|---|---|
-| T-01, T-03, T-04, T-07, T-08, T-09, T-10, T-11 | Corrected PSR/kurtosis, Bartlett autocorrelation guard, Trial Registry, inner-model calibration, TP monotonicity, dealing-range/DX guards, unified `ema200_available` (`warmup_bars=600`), `MIN_SL_PCT_IMPLIED` | Not started (audit merged v1.7 status first) |
+| T-01, T-03, T-04, T-07, T-08, T-09, T-10, T-11 | Corrected PSR/kurtosis, Bartlett autocorrelation guard, Trial Registry, inner-model calibration, TP monotonicity, dealing-range/DX guards, unified `ema200_available` (`warmup_bars=600`), `MIN_SL_PCT_IMPLIED` | Done (audited v1.7 + fixed live `atr_14`, live/backtest `require_ema200=True`, CLI meta/dual trial hooks, `eval_bars` output, and `test_wave2_audit.py`) |
 
 ### Wave 3 — Methodology & Backtest Core (PRD v1.7 §11)
 

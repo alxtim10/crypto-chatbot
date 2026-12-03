@@ -157,9 +157,9 @@ def test_prd_v17_golden_psr_kurtosis_se_bartlett_dsr_mintrl() -> None:
     actual_psr = probabilistic_sharpe_ratio(0.1, 0.0, 1000, skewness=0.0, raw_kurtosis=3.0)
     assert abs(actual_psr - expected_psr) < 1e-9
 
-    # T-01: raw_kurtosis returns 3.0 +/- 0.05 on 1e5 seeded normal samples
+    # T-01: raw_kurtosis returns 3.0 +/- 0.05 on 1e6 seeded normal samples
     rng = np.random.default_rng(12345)
-    normal_samples = rng.normal(0.0, 1.0, 100_000)
+    normal_samples = rng.normal(0.0, 1.0, 1_000_000)
     assert abs(raw_kurtosis(normal_samples) - 3.0) < 0.05
 
     # T-02: sr_std_error matches sqrt((1 + SR^2/2)/(n-1)) on near-normal series
@@ -168,12 +168,26 @@ def test_prd_v17_golden_psr_kurtosis_se_bartlett_dsr_mintrl() -> None:
     approx_normal_se = math.sqrt((1.0 + 0.5 * (adj.raw_sharpe**2)) / 999.0)
     assert adj.sr_std_error == pytest.approx(approx_normal_se, rel=0.05)
 
-    # T-03: Negative lag-1 autocorrelation (-0.6) never raises or yields NaN
-    alt = np.array([((-1) ** i) * 0.01 + 0.001 for i in range(200)], dtype=np.float64)
-    adj_alt = adjust_sharpe_for_structure(alt, bartlett_lags=1)
-    assert adj_alt.autocorr_adjusted_sharpe is None or math.isfinite(
-        adj_alt.autocorr_adjusted_sharpe
+    # T-03: Negative lag-1 autocorrelation (~ -0.6) never raises or yields NaN,
+    # and rho_1 = 0 returns exact unadjusted SR.
+    rng_ac = np.random.default_rng(99)
+    neg_ar1 = np.zeros(400, dtype=np.float64)
+    eps_ac = rng_ac.normal(0.0, 0.01, size=400)
+    for idx_ac in range(1, 400):
+        neg_ar1[idx_ac] = -0.6 * neg_ar1[idx_ac - 1] + eps_ac[idx_ac] + 0.001
+    adj_neg = adjust_sharpe_for_structure(neg_ar1, bartlett_lags=1)
+    assert -0.75 <= adj_neg.lag1_autocorr <= -0.45
+    assert adj_neg.autocorr_adjusted_sharpe is None or math.isfinite(
+        adj_neg.autocorr_adjusted_sharpe
     )
+
+    # Zero lag-1 autocorrelation -> Bartlett adjustment equals raw SR
+    zero_rho1 = np.tile([0.02, 0.02, -0.01, -0.01], 50)
+    adj_zero = adjust_sharpe_for_structure(zero_rho1, bartlett_lags=1)
+    assert abs(adj_zero.lag1_autocorr) < 0.02
+    assert adj_zero.ac_undefined is False
+    assert adj_zero.autocorr_adjusted_sharpe is not None
+    assert adj_zero.autocorr_adjusted_sharpe == pytest.approx(adj_zero.raw_sharpe, rel=0.02)
 
     # T-05: Golden DSR with M=100, sigma_trials=0.05, SR=0.1, n=1000
     exp_max = expected_max_sharpe_under_null(100, 0.05**2)

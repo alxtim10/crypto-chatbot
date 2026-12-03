@@ -50,12 +50,19 @@ INDICATOR_PARAMETERS: dict[str, int | float | str] = {
     "regime_adx_range_max": 20.0,
 }
 
-# Minimum closed-candle history per indicator (3x longest period, §5.4).
+# Minimum closed-candle history per indicator (per-indicator constants, PRD v1.7 §3.1).
 MIN_HISTORY_RETURN_1 = 2
 MIN_HISTORY_RETURN_20 = 21
 MIN_HISTORY_EMA_20 = 60
 MIN_HISTORY_EMA_50 = 150
 MIN_HISTORY_EMA_200 = 600
+
+
+def ema200_available(closed_count: int) -> bool:
+    """Single canonical predicate for EMA200 availability across live and backtest (§3.2)."""
+    return closed_count >= MIN_HISTORY_EMA_200
+
+
 MIN_HISTORY_RSI_14 = 43
 MIN_HISTORY_MACD = 87
 MIN_HISTORY_ATR_14 = 42
@@ -716,7 +723,7 @@ def compute_technical_metrics(
     vwap_mid, vwap_up, vwap_lo, vwap_z = rolling_vwap_series(highs, lows, closes, volumes, 20, 2.0)
 
     flags: list[QualityFlag] = []
-    if n < MIN_HISTORY_EMA_200:
+    if not ema200_available(n):
         flags.append(QualityFlag.SHORT_HISTORY)
 
     rsi_val = _finite_last(rsi_14, n, MIN_HISTORY_RSI_14)

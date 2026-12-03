@@ -229,7 +229,12 @@ def test_t17_meta_experiment_leakage_control_and_adr_present() -> None:
     assert res.selected_l2_reg in (0.001, 0.01, 0.1, 1.0)
 
 
-def test_t17_cli_meta_target_flag() -> None:
+def test_t17_cli_meta_target_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    trials_file = tmp_path / "trials.jsonl"
+    monkeypatch.setenv("TRIALS_JSONL_PATH", str(trials_file))
     with patch("sys.stdout", new_callable=StringIO) as fake_out:
         rc = cli_main(
             [
@@ -247,3 +252,4 @@ def test_t17_cli_meta_target_flag() -> None:
     payload = json.loads(fake_out.getvalue())
     assert payload["status"] == "INSUFFICIENT_DATA"
     assert payload["model_version"] == META_MODEL_VERSION
+    assert trials_file.is_file()

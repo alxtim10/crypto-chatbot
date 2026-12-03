@@ -9,8 +9,10 @@ from typing import NamedTuple
 
 from crypto_chatbot.analysis.indicators import (
     MIN_HISTORY_EMA_20,
-    MIN_HISTORY_EMA_200,
     compute_technical_metrics,
+)
+from crypto_chatbot.analysis.indicators import (
+    ema200_available as ema200_available,
 )
 from crypto_chatbot.analysis.regimes import classify_regime
 from crypto_chatbot.analysis.smc import analyze_smc
@@ -49,11 +51,6 @@ SETUP_PARAMETERS: dict[str, int | float | str] = {
     "trade_setup_sl_atr_buffer": SL_ATR_BUFFER,
     "trade_setup_tp_levels": 3,
 }
-
-
-def ema200_available(closed_count: int) -> bool:
-    """Single canonical predicate for EMA200 availability across live and backtest (§3.2)."""
-    return closed_count >= MIN_HISTORY_EMA_200
 
 
 def _net_reward_risk(
@@ -245,7 +242,7 @@ def _refine_with_ltf_15m(
 
     ltf_ind = compute_technical_metrics(filtered)
     ltf_struct = analyze_market_structure(filtered)
-    ltf_smc = analyze_smc(filtered, structure=ltf_struct)
+    ltf_smc = analyze_smc(filtered, structure=ltf_struct, atr_14=ltf_ind.metrics.atr_14)
     ltf_sup, ltf_res = _extract_sr_levels(ltf_struct, ltf_smc)
 
     ltf_brk = ltf_smc.latest_structure_break.event_type if ltf_smc.latest_structure_break else None

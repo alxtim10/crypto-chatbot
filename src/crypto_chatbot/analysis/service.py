@@ -1099,7 +1099,11 @@ def build_analysis_snapshot(
         structure.pivots,
         failed_breakouts,
     )
-    smc = analyze_smc(batch.candles, structure=structure)
+    smc = analyze_smc(
+        batch.candles,
+        structure=structure,
+        atr_14=ind_result.metrics.atr_14,
+    )
     actual_order_flow = order_flow or compute_closed_candle_orderflow(batch.candles)
 
     trade_setup = build_trade_setup(
@@ -1114,6 +1118,7 @@ def build_analysis_snapshot(
         htf_candles_by_tf=htf_candles_by_tf or None,
         as_of=as_of,
         use_available_time=use_available_time,
+        require_ema200=True,
         maintenance_margin_rate=maintenance_margin_rate,
         venue_max_leverage=venue_max_leverage,
     )
