@@ -35,8 +35,8 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 
 | ID | Task | Status |
 |---|---|---|
-| T-02, T-05, T-06, T-14, T-18, T-19, T-20 | SR std error, DSR from Trial Registry, MinTRL, embargo + uniqueness weights, pending lifecycle + intrabar order, stationary block bootstrap + portfolio DD, signed historical funding + cost sweep | Not started (audit merged v1.7 status first) |
-| T-16 | Feature set + Gate data audit (signed `size` in futures trades archive, orderbook archive quality, funding intervals, missing days) | Not started |
+| T-02, T-05, T-06, T-14, T-18, T-19, T-20 | SR std error, DSR from Trial Registry, MinTRL, embargo + uniqueness weights, pending lifecycle + intrabar order, stationary block bootstrap + portfolio DD, signed historical funding + cost sweep | Done |
+| T-16 | Feature set + Gate data audit (signed `size` in futures trades archive, orderbook archive quality, funding intervals, missing days) | Done |
 
 ### Wave 4 — V3 Decision (Gate 1)
 

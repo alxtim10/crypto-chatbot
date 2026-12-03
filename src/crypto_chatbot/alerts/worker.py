@@ -154,10 +154,16 @@ def render_settlement_reply(
     label_map = {
         "entry_triggered": "ENTRY TERISI (FILLED)",
         "tp1_hit": "TP1 TERCAPAI",
+        "hit_tp1": "TP1 TERCAPAI",
         "tp2_hit": "TP2 TERCAPAI",
+        "hit_tp2": "TP2 TERCAPAI",
         "tp3_hit": "TP3 TERCAPAI",
+        "hit_tp3": "TP3 TERCAPAI",
         "sl_hit": "STOP LOSS TERKENA",
+        "hit_sl": "STOP LOSS TERKENA",
         "expired": "EXPIRED (BELUM TERISI)",
+        "no_fill_expired": "NO_FILL_EXPIRED (BATAL KADALUWARSA)",
+        "no_fill_tp1_first": "NO_FILL_TP1_FIRST (TP1 TERSENTUH SEBELUM FILL)",
     }
     status_lbl = label_map.get(outcome_status, outcome_status.upper())
     r_str = (

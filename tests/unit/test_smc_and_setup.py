@@ -349,11 +349,17 @@ def test_evaluate_setup_against_candles_outcomes_and_sl_tiebreak() -> None:
     expected_sl_net = ((95.0 - 100.5) / 5.0) - ((0.0032 * 100.5) / 5.0)
     assert r_tie == pytest.approx(expected_sl_net)
 
-    # 3. Never reaches entry zone within horizon -> expired (0.0R)
+    # 3. Never reaches entry zone: TP1 touched first -> no_fill_tp1_first (legacy None -> expired)
     unfilled = [
         _candle(i, open_p=105.0, high_p=108.0, low_p=103.0, close_p=106.0) for i in range(4)
     ]
-    st_exp, _, r_exp = evaluate_setup_against_candles(record, unfilled, max_bars=4)
+    st_tp1_first, _, r_tp1_first = evaluate_setup_against_candles(record, unfilled, max_bars=4)
+    assert st_tp1_first == "no_fill_tp1_first"
+    assert r_tp1_first == pytest.approx(0.0)
+
+    st_exp, _, r_exp = evaluate_setup_against_candles(
+        record, unfilled, max_bars=4, entry_expiry_bars=None
+    )
     assert st_exp == "expired"
     assert r_exp == pytest.approx(0.0)
 

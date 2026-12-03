@@ -1377,13 +1377,16 @@ def evaluate_setup_against_candles(
     future_candles: Sequence[MarketCandle],
     *,
     max_bars: int = 24,
+    entry_expiry_bars: int | None = 6,
     cost_assumptions: CostAssumptions | None = None,
 ) -> tuple[str, datetime | None, float | None]:
     """Deterministically settle a logged setup against subsequent closed candles.
 
-    Uses causal scaled partial exits (40% TP1 + move SL to breakeven, 40% TP2, 20% TP3),
-    gap-through-SL pricing at `candle.open`, round-trip cost deduction, and never settles
-    partial TPs before `max_bars` candles have closed.
+    Shares pending-entry lifecycle & intrabar event ordering with backtest (§5.6, §7.2):
+    cancels on `NO_FILL_TP1_FIRST` / `NO_FILL_EXPIRED` when `entry_expiry_bars` is set,
+    blocks same-bar fill+TP1 credit, moves SL to breakeven from bar k+1 after TP1,
+    starts `max_bars` hold clock at fill, and applies gap-through-SL + costs.
+    Pass `entry_expiry_bars=None` for legacy v1.6 regression mode.
     """
     if setup.status != SetupStatus.READY.value:
         return "skipped_wait", None, None
@@ -1400,10 +1403,11 @@ def evaluate_setup_against_candles(
     ):
         return "skipped_wait", None, None
 
+    window_limit = (entry_expiry_bars + max_bars) if entry_expiry_bars is not None else max_bars
     candles = sorted(
         (c for c in future_candles if c.is_closed and c.open_time >= setup.as_of),
         key=lambda c: c.open_time,
-    )[:max_bars]
+    )[:window_limit]
     if not candles:
         return "pending", None, None
 
@@ -1423,10 +1427,19 @@ def evaluate_setup_against_candles(
     hit_tp2 = False
 
     for idx, candle in enumerate(candles):
+        tp1_blocked_this_bar = False
         if not triggered:
-            if candle.low <= setup.entry_high and candle.high >= setup.entry_low:
+            if entry_expiry_bars is not None and idx >= entry_expiry_bars:
+                return "no_fill_expired", candle.open_time, 0.0
+            fill_touched = candle.low <= setup.entry_high and candle.high >= setup.entry_low
+            tp1_touched = (candle.high >= setup.tp1) if is_long else (candle.low <= setup.tp1)
+            if entry_expiry_bars is not None and tp1_touched and not fill_touched:
+                return "no_fill_tp1_first", candle.close_time, 0.0
+            if fill_touched:
                 triggered = True
                 just_triggered_idx = idx
+                if entry_expiry_bars is not None and tp1_touched:
+                    tp1_blocked_this_bar = True
                 if is_long:
                     fill_price = (
                         setup.entry_high if candle.open >= setup.entry_high else candle.open
@@ -1455,7 +1468,11 @@ def evaluate_setup_against_candles(
             sl_outcome = "hit_tp2" if hit_tp2 else ("hit_tp1" if hit_tp1 else "hit_sl")
             return sl_outcome, candle.close_time, realized_r - cost_r
 
-        if not hit_tp1 and ((candle.high >= setup.tp1) if is_long else (candle.low <= setup.tp1)):
+        if (
+            not tp1_blocked_this_bar
+            and not hit_tp1
+            and ((candle.high >= setup.tp1) if is_long else (candle.low <= setup.tp1))
+        ):
             hit_tp1 = True
             leg_tp1 = (
                 (setup.tp1 - fill_price) / risk if is_long else (fill_price - setup.tp1) / risk
@@ -1464,7 +1481,11 @@ def evaluate_setup_against_candles(
             remaining -= 0.40
             current_sl = fill_price
 
-        if not hit_tp2 and ((candle.high >= setup.tp2) if is_long else (candle.low <= setup.tp2)):
+        if (
+            not tp1_blocked_this_bar
+            and not hit_tp2
+            and ((candle.high >= setup.tp2) if is_long else (candle.low <= setup.tp2))
+        ):
             hit_tp2 = True
             leg_tp2 = (
                 (setup.tp2 - fill_price) / risk if is_long else (fill_price - setup.tp2) / risk
@@ -1472,7 +1493,9 @@ def evaluate_setup_against_candles(
             realized_r += 0.40 * leg_tp2
             remaining -= 0.40
 
-        if (candle.high >= setup.tp3) if is_long else (candle.low <= setup.tp3):
+        if not tp1_blocked_this_bar and (
+            (candle.high >= setup.tp3) if is_long else (candle.low <= setup.tp3)
+        ):
             leg_tp3 = (
                 (setup.tp3 - fill_price) / risk if is_long else (fill_price - setup.tp3) / risk
             )
@@ -1480,9 +1503,24 @@ def evaluate_setup_against_candles(
             cost_r = (costs.round_trip_cost_rate * fill_price) / risk
             return "hit_tp3", candle.close_time, realized_r - cost_r
 
-    if len(candles) >= max_bars:
-        if not triggered:
-            return "expired", candles[-1].close_time, 0.0
+        bars_held_now = idx - just_triggered_idx + 1
+        if entry_expiry_bars is not None and bars_held_now >= max_bars:
+            last_close = candle.close
+            leg_end = (
+                (last_close - fill_price) / risk if is_long else (fill_price - last_close) / risk
+            )
+            realized_r += remaining * leg_end
+            cost_r = (costs.round_trip_cost_rate * fill_price) / risk
+            final_outcome = "hit_tp2" if hit_tp2 else ("hit_tp1" if hit_tp1 else "expired")
+            return final_outcome, candle.close_time, realized_r - cost_r
+
+    if not triggered and entry_expiry_bars is not None and len(candles) >= entry_expiry_bars:
+        return "no_fill_expired", candles[entry_expiry_bars - 1].close_time, 0.0
+
+    if len(candles) >= max_bars and not triggered:
+        return "expired", candles[-1].close_time, 0.0
+
+    if triggered and entry_expiry_bars is None and len(candles) >= max_bars:
         last_close = candles[-1].close
         leg_end = (last_close - fill_price) / risk if is_long else (fill_price - last_close) / risk
         realized_r += remaining * leg_end

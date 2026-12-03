@@ -617,7 +617,12 @@ def run_meta_labeling_experiment(
     # CPCV profitable path fraction
     cpcv_frac: float | None = None
     try:
-        paths = generate_cpcv_paths(dev_rows, n_groups=6, test_groups_per_path=2, embargo_bars=3)
+        paths = generate_cpcv_paths(
+            dev_rows,
+            n_groups=6,
+            test_groups_per_path=2,
+            embargo_bars=embargo_bars,
+        )
         profitable_paths = 0
         for p in paths:
             p_tr = list(p.train_indices)

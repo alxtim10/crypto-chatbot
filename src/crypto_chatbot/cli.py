@@ -2179,6 +2179,55 @@ def _run_gate_snapshot(
     return 0
 
 
+def _run_audit_gate_data(
+    *,
+    processed_dir: Path,
+    raw_dir: Path,
+    ws_dir: Path,
+    probe_live: bool,
+    out_path: Path | None,
+    as_json: bool,
+) -> int:
+    """Run deterministic Gate USDT-M archive & WS quality audit (T-16)."""
+    from crypto_chatbot.market_data.gate_audit import (
+        probe_live_gatedata_endpoints,
+        render_gate_audit_markdown,
+        run_gate_data_audit,
+    )
+
+    live_probe: dict[str, int | str] | None = None
+    sample_trades: list[dict[str, Any]] | None = None
+    if probe_live:
+        try:
+            live_probe, sample_trades = asyncio.run(probe_live_gatedata_endpoints())
+        except Exception as exc:
+            live_probe = {"probe_error": f"{type(exc).__name__}: {exc}"}
+
+    report = run_gate_data_audit(
+        processed_dir=processed_dir,
+        raw_dir=raw_dir,
+        ws_dir=ws_dir,
+        sample_trade_rows=sample_trades,
+        live_archive_probe=live_probe,
+    )
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(render_gate_audit_markdown(report), encoding="utf-8")
+
+    if as_json:
+        print(report.model_dump_json(indent=2))
+    else:
+        t_rep = report.trades_audit
+        o_rep = report.orderbook_audit
+        print(
+            f"audit-gate-data: trades={t_rep.status}({t_rep.parity_tag}) "
+            f"obu={o_rep.status}({o_rep.parity_tag}) "
+            f"funding_contracts={len(report.funding_summaries)} "
+            f"candle_entries={len(report.candle_summaries)}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crypto-chatbot")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -2823,6 +2872,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print JSON summary.",
     )
 
+    audit_parser = subcommands.add_parser(
+        "audit-gate-data",
+        help="Audit Gate trades signed size, orderbook quality, funding & missing days (T-16).",
+    )
+    audit_parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=Path("data/processed/gate"),
+        help="Processed Gate Parquet root directory (default: data/processed/gate).",
+    )
+    audit_parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=Path("data/raw/gate"),
+        help="Raw Gate archive directory (default: data/raw/gate).",
+    )
+    audit_parser.add_argument(
+        "--ws-dir",
+        type=Path,
+        default=Path("data/raw/gate/ws"),
+        help="Gate WS recorder output directory (default: data/raw/gate/ws).",
+    )
+    audit_parser.add_argument(
+        "--probe-live",
+        action="store_true",
+        help="Opt-in HTTP check against download.gatedata.org & Gate REST /trades.",
+    )
+    audit_parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional Markdown report path (e.g. docs/research/gate-data-audit-v2.md).",
+    )
+    audit_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print JSON report.",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "check-config":
         return _check_config()
@@ -2984,6 +3072,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_gate_snapshot(
             root_dir=args.root_dir,
             include_tickers=not args.no_tickers,
+            as_json=args.json,
+        )
+    if args.command == "audit-gate-data":
+        return _run_audit_gate_data(
+            processed_dir=args.processed_dir,
+            raw_dir=args.raw_dir,
+            ws_dir=args.ws_dir,
+            probe_live=args.probe_live,
+            out_path=args.out,
             as_json=args.json,
         )
 

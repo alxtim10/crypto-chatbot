@@ -101,11 +101,11 @@ class BacktestConfig(BaseModel):
     warmup_bars: int = Field(default=600, ge=50)
     max_lookback_bars: int = Field(default=1000, ge=200)
     step_bars: int = Field(default=1, ge=1)
-    entry_expiry_bars: int | None = Field(default=None, ge=1)
+    entry_expiry_bars: int | None = Field(default=6, ge=1)
     max_hold_bars: int = Field(default=24, ge=1)
     cooldown_bars: int = Field(default=1, ge=0)
     cost_assumptions: CostAssumptions = CostAssumptions()
-    bootstrap_resamples: int = Field(default=1000, ge=100)
+    bootstrap_resamples: int = Field(default=2000, ge=100)
     bootstrap_seed: int = 42
     include_long: bool = True
     include_short: bool = True
@@ -1371,6 +1371,31 @@ def render_backtest_report(report: BacktestReport) -> str:
                 f"- Max Drawdown P95             : {bs.max_drawdown_r_p95:.2f} R",
             ]
         )
+
+    if report.portfolio is not None:
+        pf_sum = report.portfolio
+        lines.append("---------------------------------------------------------------------")
+        lines.append(
+            f"Portofolio Harian ({pf_sum.n_days} hari | Max Concurrent: "
+            f"{pf_sum.max_concurrent_positions} | Portfolio MaxDD: "
+            f"{pf_sum.portfolio_max_drawdown_r:.2f} R):"
+        )
+        if pf_sum.block_bootstrap is not None:
+            bbs = pf_sum.block_bootstrap
+            lines.extend(
+                [
+                    (
+                        f"- Block Bootstrap 95% Daily CI : "
+                        f"[{bbs.daily_mean_r_ci_low:+.4f} R, {bbs.daily_mean_r_ci_high:+.4f} R]"
+                    ),
+                    (
+                        f"- Block Bootstrap 95% Trade CI : "
+                        f"[{bbs.trade_expectancy_r_ci_low:+.4f} R, "
+                        f"{bbs.trade_expectancy_r_ci_high:+.4f} R]"
+                    ),
+                    f"- Block Portfolio MaxDD P95    : {bbs.max_drawdown_r_p95:.2f} R",
+                ]
+            )
 
     if report.cost_sensitivity:
         lines.append("---------------------------------------------------------------------")
