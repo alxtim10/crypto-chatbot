@@ -16,6 +16,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from crypto_chatbot.analysis.bootstrap import stationary_block_bootstrap_ci
+from crypto_chatbot.analysis.costs import load_gate_cost_config
 from crypto_chatbot.schemas.market import Timeframe, UtcDatetime
 
 DEFAULT_VARIANT_PARAMS: dict[str, dict[str, Any]] = {
@@ -30,6 +31,9 @@ DEFAULT_VARIANT_PARAMS: dict[str, dict[str, Any]] = {
     },
     "v3": {
         "variant": "v3",
+        "execution_venue": "gate_futures_usdt",
+        "entry_type": "limit_maker",
+        "maker_fill_rule": "trade_through_1_tick",
         "ema200_gate": True,
         "max_exec_cost_r": 0.15,
         "min_net_rr_tp2": 1.5,
@@ -63,6 +67,7 @@ def compute_runtime_params_bundle(
     params_override: dict[str, Any] | None = None,
     screener_config: Any | None = None,
     universe: Sequence[str] | None = None,
+    costs_config: Any | None = None,
     mtf_engine_version: str = MTF_ENGINE_VERSION,
 ) -> tuple[str, dict[str, Any]]:
     """Single shared SHA-256 hash function used by BOTH `freeze-params` and `alerts run`.
@@ -72,6 +77,7 @@ def compute_runtime_params_bundle(
     - MTF alert engine version (`mtf_engine_version`)
     - normalized `screener.yaml` config (`screener_config_sha256`)
     - normalized `universe.txt` symbol list (`universe_sha256`)
+    - normalized `costs.gate.yaml` execution cost config (`costs_config_sha256`)
     """
     key = variant.strip().lower()
     if params_override is not None:
@@ -96,11 +102,20 @@ def compute_runtime_params_bundle(
     if universe is not None:
         universe_sha = compute_params_sha256({"universe": list(universe)})
 
+    resolved_costs = costs_config if costs_config is not None else load_gate_cost_config()
+    costs_dict = (
+        resolved_costs.model_dump(mode="json")
+        if hasattr(resolved_costs, "model_dump")
+        else dict(resolved_costs)
+    )
+    costs_sha = compute_params_sha256(costs_dict)
+
     canonical_payload: dict[str, Any] = {
         "setup_params_sha256": setup_sha,
         "mtf_engine_version": mtf_engine_version,
         "screener_config_sha256": screener_sha,
         "universe_sha256": universe_sha,
+        "costs_config_sha256": costs_sha,
     }
     digest = compute_params_sha256(canonical_payload)
     components: dict[str, Any] = {
@@ -109,6 +124,7 @@ def compute_runtime_params_bundle(
         "mtf_engine_version": mtf_engine_version,
         "screener_config_sha256": screener_sha,
         "universe_sha256": universe_sha,
+        "costs_config_sha256": costs_sha,
     }
     return digest, components
 
@@ -143,6 +159,7 @@ class FrozenParamsArtifact(BaseModel):
     mtf_engine_version: str | None = None
     screener_config_sha256: str | None = None
     universe_sha256: str | None = None
+    costs_config_sha256: str | None = None
     frozen_at: UtcDatetime
     git_sha: str | None = None
 
@@ -154,11 +171,13 @@ def freeze_variant_params(
     params_override: dict[str, Any] | None = None,
     screener_config: Any | None = None,
     universe: Sequence[str] | None = None,
+    costs_config: Any | None = None,
     screener_config_path: Path | str | None = None,
     universe_path: Path | str | None = None,
+    costs_config_path: Path | str | None = None,
     frozen_at: datetime | None = None,
 ) -> FrozenParamsArtifact:
-    """Freeze a strategy variant + MTF config/universe using the shared `params_sha256` hash."""
+    """Freeze a strategy variant + MTF config/universe/costs using `params_sha256`."""
     from crypto_chatbot.alerts.config import load_screener_config, load_universe
 
     key = variant.strip().lower()
@@ -172,12 +191,16 @@ def freeze_variant_params(
         if universe is not None
         else load_universe(universe_path or resolved_cfg.universe_path)
     )
+    resolved_costs = (
+        costs_config if costs_config is not None else load_gate_cost_config(costs_config_path)
+    )
 
     digest, components = compute_runtime_params_bundle(
         variant=key,
         params_override=params_override,
         screener_config=resolved_cfg,
         universe=resolved_universe,
+        costs_config=resolved_costs,
     )
     ts = (frozen_at or datetime.now(UTC)).astimezone(UTC)
     artifact = FrozenParamsArtifact(
@@ -188,6 +211,7 @@ def freeze_variant_params(
         mtf_engine_version=components["mtf_engine_version"],
         screener_config_sha256=components["screener_config_sha256"],
         universe_sha256=components["universe_sha256"],
+        costs_config_sha256=components["costs_config_sha256"],
         frozen_at=ts,
         git_sha=_detect_git_sha(),
     )

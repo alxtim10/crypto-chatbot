@@ -21,6 +21,12 @@ from crypto_chatbot.analysis.bootstrap import (
     compute_portfolio_and_block_bootstrap,
 )
 from crypto_chatbot.analysis.indicators import compute_technical_metrics
+from crypto_chatbot.analysis.intrabar import (
+    INTRABAR_ASSUMED_FLAG,
+    IntrabarOutcome,
+    index_1m_candles_by_4h,
+    resolve_setup_with_1m,
+)
 from crypto_chatbot.analysis.regimes import classify_regime
 from crypto_chatbot.analysis.setup import build_trade_setup
 from crypto_chatbot.analysis.smc import analyze_smc
@@ -113,6 +119,8 @@ class BacktestConfig(BaseModel):
     book_name: str = "always_on"
     flat_boundary: RoundBoundaryMode = RoundBoundaryMode.NONE
     record_decision_log: bool = True
+    use_intrabar_resolver: bool = False
+    intrabar_tick_size: float | None = Field(default=None, gt=0.0)
 
 
 class BacktestTrade(BaseModel):
@@ -121,6 +129,7 @@ class BacktestTrade(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     signal_time: UtcDatetime
+    fill_time: UtcDatetime | None = None
     exit_time: UtcDatetime | None = None
     bias: SetupBias
     regime: Regime
@@ -140,6 +149,8 @@ class BacktestTrade(BaseModel):
     be_exit: bool = False
     bars_held: int
     entry_source: str | None = None
+    intrabar_assumed: bool = False
+    flags: tuple[str, ...] = ()
 
 
 class CostSensitivityPoint(BaseModel):
@@ -217,6 +228,8 @@ class BacktestReport(BaseModel):
     max_drawdown_r: float
     max_consecutive_losses: int
     assumed_funding_fraction: float = Field(default=1.0, ge=0.0, le=1.0)
+    intrabar_assumed_trades: int = 0
+    intrabar_assumed_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
     cost_sensitivity: tuple[CostSensitivityPoint, ...] = ()
     breakeven_cost_multiplier: float | None = None
     sharpe_per_trade: float | None = None
@@ -287,8 +300,10 @@ class _SimulationOutcome:
         "fill_price",
         "fill_time",
         "gross_r",
+        "intrabar_assumed",
         "outcome",
         "remaining_history",
+        "tp_exit_fraction",
     )
 
     def __init__(
@@ -305,6 +320,8 @@ class _SimulationOutcome:
         be_exit: bool = False,
         cancel_reason: str | None = None,
         remaining_history: tuple[tuple[datetime, float], ...] = (),
+        tp_exit_fraction: float | None = None,
+        intrabar_assumed: bool = False,
     ) -> None:
         self.outcome = outcome
         self.fill_time = fill_time
@@ -317,6 +334,8 @@ class _SimulationOutcome:
         self.be_exit = be_exit
         self.cancel_reason = cancel_reason
         self.remaining_history = remaining_history
+        self.tp_exit_fraction = tp_exit_fraction
+        self.intrabar_assumed = intrabar_assumed
 
 
 def _compute_signed_funding_r(
@@ -417,6 +436,7 @@ def _simulate_setup_v17(
     current_sl = setup.stop_loss
     remaining = 1.0
     realized_r = 0.0
+    tp_exited = 0.0
     hit_tp1 = False
     hit_tp2 = False
     remaining_history: list[tuple[datetime, float]] = []
@@ -487,6 +507,7 @@ def _simulate_setup_v17(
                 fill_price=fill_price,
                 be_exit=was_be_exit,
                 remaining_history=tuple(remaining_history),
+                tp_exit_fraction=tp_exited,
             )
 
         if (
@@ -500,6 +521,7 @@ def _simulate_setup_v17(
             )
             realized_r += 0.40 * leg_tp1
             remaining -= 0.40
+            tp_exited += 0.40
             # Takes effect on the NEXT bar because SL was already evaluated above.
             current_sl = fill_price
             remaining_history.append((candle.close_time, remaining))
@@ -515,6 +537,7 @@ def _simulate_setup_v17(
             )
             realized_r += 0.40 * leg_tp2
             remaining -= 0.40
+            tp_exited += 0.40
             remaining_history.append((candle.close_time, remaining))
 
         if not tp1_blocked_this_bar and (
@@ -524,6 +547,7 @@ def _simulate_setup_v17(
                 (setup.tp3 - fill_price) / risk if is_long else (fill_price - setup.tp3) / risk
             )
             realized_r += remaining * leg_tp3
+            tp_exited += remaining
             bars_held = max(1, offset - trigger_offset + 1)
             return _SimulationOutcome(
                 outcome="hit_tp3",
@@ -535,6 +559,7 @@ def _simulate_setup_v17(
                 exit_price=setup.tp3,
                 fill_price=fill_price,
                 remaining_history=tuple(remaining_history),
+                tp_exit_fraction=min(1.0, tp_exited),
             )
 
         if flat_boundary is not RoundBoundaryMode.NONE and _is_round_boundary(
@@ -557,6 +582,7 @@ def _simulate_setup_v17(
                 exit_price=candle.close,
                 fill_price=fill_price,
                 remaining_history=tuple(remaining_history),
+                tp_exit_fraction=tp_exited,
             )
 
         bars_held_now = offset - trigger_offset + 1
@@ -578,6 +604,7 @@ def _simulate_setup_v17(
                 exit_price=candle.close,
                 fill_price=fill_price,
                 remaining_history=tuple(remaining_history),
+                tp_exit_fraction=tp_exited,
             )
 
     if not triggered or fill_time is None:
@@ -605,6 +632,7 @@ def _simulate_setup_v17(
         exit_price=last_candle.close,
         fill_price=fill_price,
         remaining_history=tuple(remaining_history),
+        tp_exit_fraction=tp_exited,
     )
 
 
@@ -665,6 +693,7 @@ def run_setup_backtest(
     *,
     config: BacktestConfig | None = None,
     ltf_candles: Sequence[MarketCandle] | None = None,
+    candles_1m: Sequence[MarketCandle] | None = None,
     funding_history: Sequence[tuple[datetime, float] | FundingRateObservation] | None = None,
     use_available_time: bool = False,
 ) -> BacktestReport:
@@ -687,6 +716,9 @@ def run_setup_backtest(
                 "Closed candle series contains time gaps or duplicate timestamps; "
                 "contiguous closed candles are required for backtest replay."
             )
+
+    use_intrabar = bool(cfg.use_intrabar_resolver or candles_1m is not None)
+    bars_1m_by_4h = index_1m_candles_by_4h(candles_1m) if use_intrabar else {}
 
     evaluated_bars = 0
     wait_signals = 0
@@ -795,14 +827,31 @@ def run_setup_backtest(
             else cfg.max_hold_bars
         )
         future = closed[idx + 1 : idx + 1 + horizon_len]
-        sim_obj = _simulate_setup_v17(
-            setup,
-            future,
-            start_bar_index=idx + 1,
-            max_hold_bars=cfg.max_hold_bars,
-            entry_expiry_bars=cfg.entry_expiry_bars,
-            flat_boundary=cfg.flat_boundary,
-        )
+        sim_obj: _SimulationOutcome | IntrabarOutcome | None
+        if use_intrabar:
+            sim_obj = resolve_setup_with_1m(
+                setup,
+                future,
+                bars_1m_by_4h=bars_1m_by_4h,
+                start_bar_index=idx + 1,
+                max_hold_bars=cfg.max_hold_bars,
+                entry_expiry_bars=cfg.entry_expiry_bars,
+                tick_size=cfg.intrabar_tick_size,
+                is_boundary_fn=(
+                    None
+                    if cfg.flat_boundary is RoundBoundaryMode.NONE
+                    else lambda c: _is_round_boundary(c, cfg.flat_boundary)
+                ),
+            )
+        else:
+            sim_obj = _simulate_setup_v17(
+                setup,
+                future,
+                start_bar_index=idx + 1,
+                max_hold_bars=cfg.max_hold_bars,
+                entry_expiry_bars=cfg.entry_expiry_bars,
+                flat_boundary=cfg.flat_boundary,
+            )
         if (
             sim_obj is None
             or sim_obj.cancel_reason is not None
@@ -856,7 +905,17 @@ def run_setup_backtest(
 
         risk = abs(setup.entry_mid - setup.stop_loss)
         exec_costs = cfg.cost_assumptions.model_copy(update={"funding_bps_per_24h": 0.0})
-        exec_cost_r = (exec_costs.round_trip_cost_rate * fill_price) / risk
+        if sim_obj.tp_exit_fraction is not None and exec_costs.execution_style == "gate_limit":
+            exec_rate = (
+                exec_costs.realized_round_trip_cost_bps(
+                    tp_exit_fraction=sim_obj.tp_exit_fraction,
+                    include_funding=False,
+                )
+                / 10_000.0
+            )
+        else:
+            exec_rate = exec_costs.round_trip_cost_rate
+        exec_cost_r = (exec_rate * fill_price) / risk
         held_hours = bars_held * (tf.duration.total_seconds() / 3600.0)
         signed_fund_r, funding_assumed = _compute_signed_funding_r(
             is_long=(setup.bias is SetupBias.LONG),
@@ -895,7 +954,7 @@ def run_setup_backtest(
             fee_r=round(cost_r, 4),
             reason=(
                 f"FEE: deducted exec+funding cost {cost_r:.4f} R "
-                f"({exec_costs.round_trip_cost_rate * 10000:.1f} bps round-trip + "
+                f"({exec_rate * 10000:.1f} bps round-trip + "
                 f"{held_hours:.1f}h funding)."
             ),
         )
@@ -926,9 +985,11 @@ def run_setup_backtest(
                 ),
             )
 
+        trade_flags = (INTRABAR_ASSUMED_FLAG,) if sim_obj.intrabar_assumed else ()
         trades.append(
             BacktestTrade(
                 signal_time=as_of,
+                fill_time=fill_time,
                 exit_time=exit_time,
                 bias=setup.bias,
                 regime=reg,
@@ -948,6 +1009,8 @@ def run_setup_backtest(
                 be_exit=sim_obj.be_exit,
                 bars_held=bars_held,
                 entry_source=setup.entry_source,
+                intrabar_assumed=sim_obj.intrabar_assumed,
+                flags=trade_flags,
             )
         )
         idx = max(idx + cfg.step_bars, exit_bar_idx + cfg.cooldown_bars)
@@ -961,6 +1024,8 @@ def run_setup_backtest(
         if executed_trades > 0
         else 0.0
     )
+    intrabar_assumed_count = sum(1 for t in trades if t.intrabar_assumed)
+    intrabar_assumed_frac = intrabar_assumed_count / executed_trades if executed_trades > 0 else 0.0
     cost_sens, be_cost_mult = _compute_cost_sensitivity(trades)
     portfolio_summary = compute_portfolio_and_block_bootstrap(
         trades,
@@ -1076,6 +1141,8 @@ def run_setup_backtest(
         max_drawdown_r=round(max_dd_r, 4),
         max_consecutive_losses=max_consec_losses,
         assumed_funding_fraction=round(assumed_funding_frac, 4),
+        intrabar_assumed_trades=intrabar_assumed_count,
+        intrabar_assumed_fraction=round(intrabar_assumed_frac, 4),
         cost_sensitivity=cost_sens,
         breakeven_cost_multiplier=be_cost_mult,
         sharpe_per_trade=round(sharpe_trade, 4) if sharpe_trade is not None else None,
@@ -1098,6 +1165,7 @@ def run_dual_paper_book_backtest(
     config: BacktestConfig | None = None,
     boundary_mode: RoundBoundaryMode = RoundBoundaryMode.DAILY_UTC,
     ltf_candles: Sequence[MarketCandle] | None = None,
+    candles_1m: Sequence[MarketCandle] | None = None,
     funding_history: Sequence[tuple[datetime, float] | FundingRateObservation] | None = None,
     use_available_time: bool = False,
 ) -> DualBookComparisonReport:
@@ -1123,6 +1191,7 @@ def run_dual_paper_book_backtest(
         candles,
         config=always_cfg,
         ltf_candles=ltf_candles,
+        candles_1m=candles_1m,
         funding_history=funding_history,
         use_available_time=use_available_time,
     )
@@ -1130,6 +1199,7 @@ def run_dual_paper_book_backtest(
         candles,
         config=flat_cfg,
         ltf_candles=ltf_candles,
+        candles_1m=candles_1m,
         funding_history=funding_history,
         use_available_time=use_available_time,
     )

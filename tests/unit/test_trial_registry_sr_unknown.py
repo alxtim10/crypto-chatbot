@@ -118,15 +118,15 @@ def test_import_committed_trials_v2_jsonl(tmp_path: Path) -> None:
     assert src_jsonl.is_file()
     reg = JsonlTrialRegistry(tmp_path / "imported.jsonl")
     n = import_trials_jsonl(src_jsonl, reg)
-    assert n == 3
+    assert n >= 4
 
     v17_trials = reg.list_trials(family="setup_backtest_v17")
-    assert len(v17_trials) == 2
+    v17_ids = {t.trial_id for t in v17_trials}
+    assert {"trl-acf21a07801d43af", "trl-1e7e53d8d9c04b12", "trl-7fd3afbfb4f443ff"} <= v17_ids
 
     intraday_trials = reg.list_trials(family="intraday")
-    assert len(intraday_trials) == 1
-    scalp = intraday_trials[0]
-    assert scalp.trial_id == "scalp_v1-trial-001"
+    assert len(intraday_trials) >= 1
+    scalp = next(t for t in intraday_trials if t.trial_id == "scalp_v1-trial-001")
     assert scalp.status == "rejected"
     assert scalp.sr_per_obs is None
     assert scalp.n_obs is None

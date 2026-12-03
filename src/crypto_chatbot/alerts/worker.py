@@ -55,11 +55,18 @@ def compute_active_params_sha256(
     universe: Sequence[str] | None = None,
 ) -> str:
     """Compute canonical SHA-256 via the shared `compute_runtime_params_bundle` function."""
-    variant = "v3"
+    from crypto_chatbot.alerts.config import load_screener_config, load_universe
+
+    resolved_cfg = screener_config if screener_config is not None else load_screener_config()
+    resolved_universe = (
+        tuple(universe)
+        if universe is not None
+        else load_universe(resolved_cfg.effective_universe_path)
+    )
     digest, _ = compute_runtime_params_bundle(
-        variant=variant,
-        screener_config=screener_config,
-        universe=universe,
+        variant="v3",
+        screener_config=resolved_cfg,
+        universe=resolved_universe,
         mtf_engine_version=MTF_ENGINE_VERSION,
     )
     return digest

@@ -42,9 +42,9 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 
 | ID | Task | Status |
 |---|---|---|
-| N-05 | 1m intrabar resolver (`analysis/intrabar.py`) + 5 mandatory tests (shift, closed-bar, random entry, resolver parity vs legacy, determinism) | Not started |
-| T-22 | Freeze `v3-gate` parameters (`freeze-params v3`) before first Gate benchmark run | Not started |
-| T-21 + T-12 | Benchmark `v3-gate` + Promotion Gate 1 decision (`backtest -> paper`) | Not started |
+| N-05 | 1m intrabar resolver (`analysis/intrabar.py`) + 5 mandatory tests (shift, closed-bar, random entry, resolver parity vs legacy, determinism) | Done (`analysis/intrabar.py`, `analysis/backtest.py`, `tests/unit/test_intrabar.py`) |
+| T-22 | Freeze `v3-gate` parameters (`freeze-params v3`) before first Gate benchmark run | Done (`frozen_params.json`, `analysis/costs.py`, `costs_config_sha256` bound) |
+| T-21 + T-12 | Benchmark `v3-gate` + Promotion Gate 1 decision (`backtest -> paper`) | Done (`REJECTED_GATE1` 1/10 criteria — `docs/research/benchmark-v3-gate.md`, `docs/research/trials-v2.jsonl` trial `trl-7fd3afbfb4f443ff`; Wave 5 held per §8.1) |
 
 ### Wave 5 — Only if Gate 1 Passes
 

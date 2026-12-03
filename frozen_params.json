@@ -1,0 +1,23 @@
+{
+  "variant": "v3",
+  "params": {
+    "variant": "v3",
+    "execution_venue": "gate_futures_usdt",
+    "entry_type": "limit_maker",
+    "maker_fill_rule": "trade_through_1_tick",
+    "ema200_gate": true,
+    "max_exec_cost_r": 0.15,
+    "min_net_rr_tp2": 1.5,
+    "entry_expiry_bars": 6,
+    "max_hold_bars": 24,
+    "warmup_bars": 600
+  },
+  "params_sha256": "2301bddc9b72333134a0c5c20faa63b7b6efc0dc52515a4130ed47f86e0daa24",
+  "setup_params_sha256": "70726978004857d142b2251698e166d5df7a5df2da934cc70427415da4489079",
+  "mtf_engine_version": "mtf-15m-v2",
+  "screener_config_sha256": "4d908ce5ba89c3bae20b8ea4d73ceb2eafee6f983ddb67bcc8b465dde4dcae3a",
+  "universe_sha256": "b2ac60dd304e4e2c9e8ba51c34bb14c4a8722019bff3ffef6752c36a167cb02e",
+  "costs_config_sha256": "37ccdcb18a4919cac7e44be946be79534f5f00ee3fb021d6b410dd67e27eb2e7",
+  "frozen_at": "2026-12-03T08:15:26.612310Z",
+  "git_sha": "f75b3441a86a"
+}

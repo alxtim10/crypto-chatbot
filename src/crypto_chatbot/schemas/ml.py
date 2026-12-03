@@ -37,10 +37,18 @@ class CostAssumptions(BaseModel):
     spread_bps: FiniteFloat = Field(default=5.0, ge=0.0)
     slippage_bps: FiniteFloat = Field(default=5.0, ge=0.0)
     funding_bps_per_24h: FiniteFloat = Field(default=2.0, ge=0.0)
-    execution_style: Literal["taker", "maker"] = "taker"
+    execution_style: Literal["taker", "maker", "gate_limit"] = "taker"
 
     @property
     def round_trip_cost_bps(self) -> float:
+        if self.execution_style == "gate_limit":
+            # Worst-case round trip (maker limit entry + taker SL/time-stop + slippage)
+            return (
+                self.maker_fee_bps_per_side
+                + self.fee_bps_per_side
+                + self.slippage_bps
+                + self.funding_bps_per_24h
+            )
         if self.execution_style == "maker":
             return (
                 2.0 * self.maker_fee_bps_per_side
@@ -52,6 +60,34 @@ class CostAssumptions(BaseModel):
             + self.spread_bps
             + self.slippage_bps
             + self.funding_bps_per_24h
+        )
+
+    def realized_round_trip_cost_bps(
+        self,
+        *,
+        tp_exit_fraction: float,
+        include_funding: bool = False,
+    ) -> float:
+        """Compute realized round-trip execution cost given TP vs SL/TS exit split.
+
+        In `gate_limit` mode (PROJECT_PLAN §6), entry is always maker limit, TP exits
+        pay maker fees (`tp_exit_fraction`), and any remainder closed at SL / BE /
+        time stop pays taker fee + default slippage.
+        """
+        tp_frac = min(1.0, max(0.0, float(tp_exit_fraction)))
+        taker_frac = 1.0 - tp_frac
+        funding = self.funding_bps_per_24h if include_funding else 0.0
+        if self.execution_style == "gate_limit":
+            return (
+                self.maker_fee_bps_per_side
+                + (tp_frac * self.maker_fee_bps_per_side)
+                + (taker_frac * (self.fee_bps_per_side + self.slippage_bps))
+                + funding
+            )
+        return (
+            self.round_trip_cost_bps
+            if include_funding
+            else (self.round_trip_cost_bps - self.funding_bps_per_24h)
         )
 
     @property

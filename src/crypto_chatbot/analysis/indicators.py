@@ -707,8 +707,8 @@ def compute_technical_metrics(
     closes = np.fromiter((c.close for c in candles), dtype=np.float64, count=n)
     volumes = np.fromiter((c.base_volume for c in candles), dtype=np.float64, count=n)
 
-    ret_1 = simple_return_series(closes, 1)
-    ret_20 = simple_return_series(closes, 20)
+    ret_1 = simple_return_series(closes[-2:] if n >= MIN_HISTORY_RETURN_1 else closes, 1)
+    ret_20 = simple_return_series(closes[-21:] if n >= MIN_HISTORY_RETURN_20 else closes, 20)
     ema_20 = ema_series(closes, 20)
     ema_50 = ema_series(closes, 50)
     ema_200 = ema_series(closes, 200)
@@ -716,11 +716,28 @@ def compute_technical_metrics(
     macd_line, macd_signal, macd_hist = macd_series(closes, 12, 26, 9)
     atr_14, atr_pct = atr_series(highs, lows, closes, 14)
     adx_14, plus_di_14, minus_di_14 = adx_dmi_series(highs, lows, closes, 14)
-    rel_vol_20, zero_vol_mask = relative_volume_series(volumes, 20)
-    atr_pct_100 = atr_percentile_series(atr_pct, 100)
-    bb_mid, bb_upper, bb_lower, bb_pct_b, bb_bandwidth = bollinger_bands_series(closes, 20, 2.0)
-    dc_upper, dc_lower, dc_mid = donchian_channel_series(highs, lows, 20)
-    vwap_mid, vwap_up, vwap_lo, vwap_z = rolling_vwap_series(highs, lows, closes, volumes, 20, 2.0)
+    rel_vol_20, zero_vol_mask = relative_volume_series(
+        volumes[-21:] if n >= MIN_HISTORY_REL_VOL_20 else volumes, 20
+    )
+    atr_pct_100 = atr_percentile_series(
+        atr_pct[-100:] if n >= MIN_HISTORY_ATR_PCT_100 else atr_pct, 100
+    )
+    bb_mid, bb_upper, bb_lower, bb_pct_b, bb_bandwidth = bollinger_bands_series(
+        closes[-20:] if n >= MIN_HISTORY_BOLLINGER_20 else closes, 20, 2.0
+    )
+    dc_upper, dc_lower, dc_mid = donchian_channel_series(
+        highs[-20:] if n >= MIN_HISTORY_DONCHIAN_20 else highs,
+        lows[-20:] if n >= MIN_HISTORY_DONCHIAN_20 else lows,
+        20,
+    )
+    vwap_mid, vwap_up, vwap_lo, vwap_z = rolling_vwap_series(
+        highs[-20:] if n >= MIN_HISTORY_VWAP_20 else highs,
+        lows[-20:] if n >= MIN_HISTORY_VWAP_20 else lows,
+        closes[-20:] if n >= MIN_HISTORY_VWAP_20 else closes,
+        volumes[-20:] if n >= MIN_HISTORY_VWAP_20 else volumes,
+        20,
+        2.0,
+    )
 
     flags: list[QualityFlag] = []
     if not ema200_available(n):

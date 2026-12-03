@@ -2228,6 +2228,70 @@ def _run_audit_gate_data(
     return 0
 
 
+def _run_benchmark_v3_gate(
+    *,
+    universe_path: Path,
+    processed_dir: Path,
+    costs_config_path: Path,
+    frozen_params_path: Path,
+    trials_file: Path,
+    out_path: Path | None,
+    workers: int,
+    seed: int,
+    as_json: bool,
+) -> int:
+    """Run multi-asset `v3-gate` benchmark & Gate 1 decision (T-21, T-12)."""
+    from crypto_chatbot.alerts.config import load_universe
+    from crypto_chatbot.analysis.costs import load_gate_cost_config
+    from crypto_chatbot.analysis.forward_proof import load_frozen_params
+    from crypto_chatbot.analysis.gate1 import (
+        render_gate1_markdown_report,
+        run_v3_gate_benchmark_and_evaluate,
+    )
+    from crypto_chatbot.ml.trials import JsonlTrialRegistry
+
+    symbols = load_universe(universe_path)
+    gate_costs = load_gate_cost_config(costs_config_path)
+    if not frozen_params_path.is_file():
+        print(
+            f"Error: {frozen_params_path} not found. Run `crypto-chatbot freeze-params v3` first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    frozen = load_frozen_params(frozen_params_path)
+    trials_reg = JsonlTrialRegistry(trials_file)
+    prior_trials = trials_reg.list_trials(family="setup_backtest_v17", obs_frequency="per_trade")
+
+    report, trial_row = run_v3_gate_benchmark_and_evaluate(
+        universe=symbols,
+        processed_dir=processed_dir,
+        gate_costs=gate_costs,
+        frozen_params_sha256=frozen.params_sha256,
+        prior_trials=prior_trials,
+        workers=max(1, workers),
+        seed=seed,
+        verbose=not as_json,
+    )
+    trials_reg.record_trial(trial_row)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(render_gate1_markdown_report(report), encoding="utf-8")
+
+    if as_json:
+        print(report.model_dump_json(indent=2))
+    else:
+        passed_n = sum(1 for c in report.criteria if c.passed)
+        print(
+            f"benchmark-v3-gate: decision={report.decision} "
+            f"criteria={passed_n}/{len(report.criteria)} "
+            f"dev_trades={report.dev_trades_count} holdout_trades={report.holdout_trades_count} "
+            f"dev_exp_1x={report.dev_expectancy_1x:+.4f}R dsr={report.dsr_value:.4f} "
+            f"(trial={trial_row.trial_id})"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crypto-chatbot")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -2911,6 +2975,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print JSON report.",
     )
 
+    gate1_parser = subcommands.add_parser(
+        "benchmark-v3-gate",
+        help="Run multi-asset `v3-gate` benchmark & Promotion Gate 1 evaluation (T-21, T-12).",
+    )
+    gate1_parser.add_argument(
+        "--universe",
+        type=Path,
+        default=Path("config/universe.txt"),
+        help="Path to Gate symbol universe file (default: config/universe.txt).",
+    )
+    gate1_parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=Path("data/processed/gate"),
+        help="Processed Gate Parquet root directory (default: data/processed/gate).",
+    )
+    gate1_parser.add_argument(
+        "--costs-config",
+        type=Path,
+        default=Path("config/costs.gate.yaml"),
+        help="Path to Gate cost config YAML (default: config/costs.gate.yaml).",
+    )
+    gate1_parser.add_argument(
+        "--frozen-params",
+        type=Path,
+        default=Path("frozen_params.json"),
+        help="Path to frozen_params.json generated before benchmark.",
+    )
+    gate1_parser.add_argument(
+        "--trials-file",
+        type=Path,
+        default=Path("docs/research/trials-v2.jsonl"),
+        help="JSONL Trial Registry file (default: docs/research/trials-v2.jsonl).",
+    )
+    gate1_parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional Markdown report path (e.g. docs/research/benchmark-v3-gate.md).",
+    )
+    gate1_parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Parallel worker processes across symbols (default: 4).",
+    )
+    gate1_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Bootstrap / random-entry seed (default: 42).",
+    )
+    gate1_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print JSON report.",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "check-config":
         return _check_config()
@@ -3081,6 +3203,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             ws_dir=args.ws_dir,
             probe_live=args.probe_live,
             out_path=args.out,
+            as_json=args.json,
+        )
+    if args.command == "benchmark-v3-gate":
+        return _run_benchmark_v3_gate(
+            universe_path=args.universe,
+            processed_dir=args.processed_dir,
+            costs_config_path=args.costs_config,
+            frozen_params_path=args.frozen_params,
+            trials_file=args.trials_file,
+            out_path=args.out,
+            workers=args.workers,
+            seed=args.seed,
             as_json=args.json,
         )
 
