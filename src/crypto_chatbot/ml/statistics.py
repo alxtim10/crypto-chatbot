@@ -278,7 +278,7 @@ def deflated_sharpe_ratio(
     *,
     trials: int,
     variance_of_trial_sharpes: float | None = None,
-    trial_sharpes: Sequence[float] | None = None,
+    trial_sharpes: Sequence[float | None] | None = None,
     obs_frequency: str | None = None,
     trial_frequencies: Sequence[str] | None = None,
     significance: float = 0.95,
@@ -286,9 +286,10 @@ def deflated_sharpe_ratio(
     """Deflated Sharpe ratio: PSR against the expected maximum Sharpe under the null.
 
     `trials` is the number of independent strategy configurations evaluated at the same
-    observation frequency. For `trials == 1`, `E[max SR_0] = 0` so `DSR == PSR(0)`.
-    For `trials > 1`, either `variance_of_trial_sharpes` or `trial_sharpes` (>= 2 values)
-    must be provided explicitly (no unit-mismatched default of 1.0).
+    observation frequency (including trials flagged `SR_UNKNOWN`). For `trials == 1`,
+    `E[max SR_0] = 0` so `DSR == PSR(0)`. For `trials > 1`, either `variance_of_trial_sharpes`
+    or `trial_sharpes` (>= 2 finite non-null values; `None` entries are excluded from
+    `sigma_trials` estimation) must be provided explicitly.
     """
     if trials < 1:
         raise ValueError("trials must be >= 1")
@@ -316,9 +317,14 @@ def deflated_sharpe_ratio(
         expected_max = 0.0
     else:
         if trial_sharpes is not None:
-            if len(trial_sharpes) < 2:
-                raise ValueError("trial_sharpes must contain at least 2 entries when trials > 1")
-            var_trials = float(np.var(np.asarray(trial_sharpes, dtype=np.float64), ddof=1))
+            known_sharpes = [
+                float(s) for s in trial_sharpes if s is not None and math.isfinite(float(s))
+            ]
+            if len(known_sharpes) < 2:
+                raise ValueError(
+                    "trial_sharpes must contain at least 2 finite non-null entries when trials > 1"
+                )
+            var_trials = float(np.var(np.asarray(known_sharpes, dtype=np.float64), ddof=1))
         elif variance_of_trial_sharpes is not None:
             if variance_of_trial_sharpes < 0.0:
                 raise ValueError("variance_of_trial_sharpes must be non-negative")

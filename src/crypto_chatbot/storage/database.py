@@ -162,3 +162,12 @@ def init_db(engine: Engine) -> None:
                 "ADD COLUMN IF NOT EXISTS strategy VARCHAR(32) NOT NULL DEFAULT 'swing_mtf';"
             )
         )
+        # N-08: allow SR_UNKNOWN trials with null n_obs, explicit status, and flags
+        conn.execute(text("ALTER TABLE trials ALTER COLUMN n_obs DROP NOT NULL;"))
+        conn.execute(text("ALTER TABLE trials ADD COLUMN IF NOT EXISTS status VARCHAR(32);"))
+        conn.execute(
+            text(
+                "ALTER TABLE trials "
+                "ADD COLUMN IF NOT EXISTS flags JSONB NOT NULL DEFAULT '[]'::jsonb;"
+            )
+        )

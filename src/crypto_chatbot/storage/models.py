@@ -675,7 +675,11 @@ class TrialRow(Base):
     timeframe: Mapped[str] = mapped_column(String(16), nullable=False)
     obs_frequency: Mapped[str] = mapped_column(String(32), nullable=False)
     sr_per_obs: Mapped[float | None] = mapped_column(Double, nullable=True)
-    n_obs: Mapped[int] = mapped_column(Integer, nullable=False)
+    n_obs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    flags: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default="[]", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     git_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
