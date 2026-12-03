@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crypto-chatbot"
-version = "0.1.0"
-description = "Telegram research and education chatbot for crypto markets with deterministic analysis and Gemini narration."
+version = "2.0.0"
+description = "Personal crypto edge-discovery, validation, and execution engine for Gate USDT-M perpetual futures."
 readme = "PROJECT_PLAN.md"
 requires-python = ">=3.12"
 dependencies = [
     "python-telegram-bot>=22.8,<23",
-    "google-genai>=3.6,<4",
     "ccxt>=4.5,<5",
     "pandas>=3.1,<4",
+    "pyarrow>=18,<24",
     "numpy>=2.5,<3",
     "pydantic>=2.14,<3",
     "pydantic-settings>=2.16,<3",
@@ -55,7 +55,7 @@ files = ["src", "tests"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["ccxt", "ccxt.*"]
+module = ["ccxt", "ccxt.*", "pyarrow", "pyarrow.*", "matplotlib", "matplotlib.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]

@@ -193,8 +193,6 @@ def test_settings_resample_from_validation() -> None:
     s = Settings(
         _env_file=None,
         telegram_bot_token=SecretStr("123:abc"),
-        gemini_api_key=SecretStr("gem-key"),
-        gemini_model="gemini-2.5-flash",
         database_url=SecretStr("postgresql+psycopg://u:p@localhost:5432/db"),
         allowed_telegram_user_ids=(111,),
         resample_from="1H",

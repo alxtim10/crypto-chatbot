@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from crypto_chatbot.analysis.cross_venue import compute_cross_venue_derivatives
 from crypto_chatbot.analysis.derivatives import (
@@ -26,7 +26,6 @@ from crypto_chatbot.analysis.indicators import (
     INDICATOR_PARAMETERS,
     compute_technical_metrics,
 )
-from crypto_chatbot.analysis.macro import build_macro_benchmark_context
 from crypto_chatbot.analysis.mtf import (
     MTF_REGIME_LABELS as MTF_REGIME_LABELS,
 )
@@ -62,24 +61,21 @@ from crypto_chatbot.market_data.fallback_provider import (
     FallbackMarketDataProvider,
 )
 from crypto_chatbot.market_data.gate_risk_tiers import GateRiskTiersClient
-from crypto_chatbot.market_data.macro_provider import DxyMarketDataProvider
 from crypto_chatbot.market_data.quality import (
     determine_quality_status,
     is_candle_stale,
 )
 from crypto_chatbot.market_data.resampling import resample_candles
 from crypto_chatbot.market_data.symbols import resolve_default_perp_symbol
-from crypto_chatbot.market_data.tradingview import compare_packet_with_exchange_candles
-from crypto_chatbot.ml.shadow import ShadowInferenceEngine
-from crypto_chatbot.news.pipeline import aggregate_sentiment
+
+if TYPE_CHECKING:
+    from crypto_chatbot.ml.shadow import ShadowInferenceEngine
 from crypto_chatbot.schemas.analysis import (
     AnalysisSnapshot,
     DerivativesMetrics,
     Fact,
     InputRange,
     PositioningPanel,
-    SentimentPanelDiagnostics,
-    SentimentSourceStatus,
     SetupStatus,
     SmcSummary,
     StructureEvent,
@@ -93,7 +89,6 @@ from crypto_chatbot.schemas.derivatives import (
     DerivativesContext,
     OrderFlowMetrics,
 )
-from crypto_chatbot.schemas.macro import MacroBenchmarkContext
 from crypto_chatbot.schemas.market import (
     MULTI_STYLE_SCAN_TIMEFRAMES,
     MarketCandle,
@@ -103,17 +98,12 @@ from crypto_chatbot.schemas.market import (
     QualityStatus,
     Timeframe,
 )
-from crypto_chatbot.schemas.news import FearGreedObservation, SentimentMetrics, SentimentObservation
-from crypto_chatbot.schemas.tradingview import TradingViewMetrics, TradingViewPacket
 from crypto_chatbot.storage.repositories import (
     ContractStatsRepository,
     DerivativesRepository,
-    FearGreedRepository,
     MarketRepository,
     ModelPredictionRepository,
-    NewsRepository,
     SetupLogRepository,
-    TradingViewRepository,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,36 +186,6 @@ def _compute_derivatives_digest(metrics: DerivativesMetrics) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _compute_tradingview_digest(metrics: TradingViewMetrics) -> str:
-    encoded = json.dumps(
-        metrics.model_dump(mode="json"),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _compute_sentiment_digest(metrics: SentimentMetrics) -> str:
-    encoded = json.dumps(
-        metrics.model_dump(mode="json"),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _compute_macro_digest(metrics: MacroBenchmarkContext) -> str:
-    encoded = json.dumps(
-        metrics.model_dump(mode="json"),
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _compute_snapshot_id(
     *,
     provider: str,
@@ -240,9 +200,6 @@ def _compute_snapshot_id(
     quality_status: QualityStatus,
     quality_flags: Sequence[QualityFlag],
     derivatives_digest: str | None = None,
-    tradingview_digest: str | None = None,
-    sentiment_digest: str | None = None,
-    macro_digest: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "as_of": as_of.isoformat(),
@@ -259,12 +216,6 @@ def _compute_snapshot_id(
     }
     if derivatives_digest is not None:
         payload["derivatives_digest"] = derivatives_digest
-    if tradingview_digest is not None:
-        payload["tradingview_digest"] = tradingview_digest
-    if sentiment_digest is not None:
-        payload["sentiment_digest"] = sentiment_digest
-    if macro_digest is not None:
-        payload["macro_digest"] = macro_digest
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
         "utf-8"
     )
@@ -311,13 +262,10 @@ def _build_facts(
     derivatives: DerivativesMetrics | None = None,
     smc: SmcSummary | None = None,
     trade_setup: TradeSetup | None = None,
-    tradingview: TradingViewMetrics | None = None,
-    sentiment: SentimentMetrics | None = None,
     order_flow: OrderFlowMetrics | None = None,
     cross_venue_derivatives: CrossVenueDerivativesSummary | None = None,
     statistics: StatisticalMetrics | None = None,
     volatility_percentile: float | None = None,
-    macro_context: MacroBenchmarkContext | None = None,
 ) -> tuple[tuple[Fact, ...], dict[str, str]]:
     facts: list[Fact] = []
     fact_ids_by_key: dict[str, str] = {}
@@ -481,20 +429,6 @@ def _build_facts(
             else None,
             "%",
             "percent",
-        )
-        add_fact(
-            "hurst_exponent",
-            "Eksponen Hurst (persistensi)",
-            statistics.hurst_exponent,
-            "index",
-            "decimal_2",
-        )
-        add_fact(
-            "ou_half_life",
-            "Half-life mean reversion",
-            statistics.ou_half_life,
-            "bar",
-            "decimal_1",
         )
 
     if volatility_percentile is not None:
@@ -872,70 +806,6 @@ def _build_facts(
             fact_source=m15_src,
         )
 
-    if tradingview is not None:
-        tv_src = (
-            f"tradingview:{tradingview.venue}:{tradingview.provider_symbol}:"
-            f"{tradingview.timeframe.value}"
-        )
-        add_fact(
-            "tv_close",
-            "Harga close TradingView",
-            tradingview.tv_close,
-            quote_currency,
-            "price",
-            fact_as_of=tradingview.candle_close_time,
-            fact_source=tv_src,
-        )
-        add_fact(
-            "tv_exchange_deviation_bps",
-            "Deviasi harga TradingView vs bursa",
-            tradingview.max_deviation_bps,
-            "bps",
-            "bps",
-            fact_as_of=tradingview.candle_close_time,
-            fact_source=tv_src,
-        )
-        add_fact(
-            "tv_rule_score",
-            "Skor aturan TradingView (bukan probabilitas)",
-            tradingview.rule_score,
-            "score",
-            "signed_decimal_2",
-            fact_as_of=tradingview.candle_close_time,
-            fact_source=tv_src,
-        )
-
-    if sentiment is not None and sentiment.article_count > 0:
-        sent_src = f"news:{sentiment.model_version}:{sentiment.canonical_symbol}"
-        sent_time = sentiment.latest_available_time or as_of
-        add_fact(
-            "sentiment_net_score",
-            "Skor sentimen berita 24h (bukan probabilitas)",
-            sentiment.net_sentiment_score,
-            "score",
-            "signed_decimal_2",
-            fact_as_of=sent_time,
-            fact_source=sent_src,
-        )
-        add_fact(
-            "sentiment_confidence",
-            "Confidence sentimen berita 24h",
-            sentiment.mean_confidence * 100.0,
-            "%",
-            "percent",
-            fact_as_of=sent_time,
-            fact_source=sent_src,
-        )
-        add_fact(
-            "sentiment_article_count",
-            "Artikel berita unik (24h)",
-            float(sentiment.article_count),
-            "artikel",
-            "integer",
-            fact_as_of=sent_time,
-            fact_source=sent_src,
-        )
-
     if order_flow is not None and order_flow.has_order_flow:
         add_fact(
             "order_flow_taker_buy_ratio",
@@ -971,51 +841,6 @@ def _build_facts(
                 "bps",
                 "bps",
                 fact_source=cv_src,
-            )
-
-    if macro_context is not None:
-        if macro_context.dxy is not None:
-            dxy_src = f"yahoo:nyb:{macro_context.dxy.symbol}"
-            add_fact(
-                "dxy_last_close",
-                "Harga penutupan DXY",
-                macro_context.dxy.last_close,
-                "USD",
-                "price",
-                fact_as_of=macro_context.dxy.as_of,
-                fact_source=dxy_src,
-            )
-            add_fact(
-                "dxy_rolling_corr_20",
-                "Korelasi rolling DXY (20 bar)",
-                macro_context.dxy.rolling_corr_20,
-                "r",
-                "signed_decimal_2",
-                fact_as_of=macro_context.dxy.as_of,
-                fact_source=dxy_src,
-            )
-        if (
-            macro_context.btc_benchmark is not None
-            and macro_context.btc_benchmark.leader_alignment != "self"
-        ):
-            btc_src = f"binance:{macro_context.btc_benchmark.canonical_symbol}"
-            add_fact(
-                "alt_relative_strength_vs_btc_20",
-                "Relative strength vs BTC (20 bar)",
-                macro_context.btc_benchmark.relative_strength_20_pct,
-                "%",
-                "percent",
-                fact_as_of=macro_context.btc_benchmark.as_of,
-                fact_source=btc_src,
-            )
-            add_fact(
-                "alt_beta_vs_btc_20",
-                "Rolling Beta vs BTC (20 bar)",
-                macro_context.btc_benchmark.rolling_beta_20,
-                "beta",
-                "decimal_2",
-                fact_as_of=macro_context.btc_benchmark.as_of,
-                fact_source=btc_src,
             )
 
     return tuple(facts), fact_ids_by_key
@@ -1084,8 +909,6 @@ def _insufficient_snapshot(
     extra_notes: Sequence[str] = (),
     extra_params: Mapping[str, int | float | str] | None = None,
     derivatives_digest: str | None = None,
-    tradingview_digest: str | None = None,
-    sentiment_digest: str | None = None,
 ) -> AnalysisSnapshot:
     snap_id = _compute_snapshot_id(
         provider=batch.metadata.provider,
@@ -1100,8 +923,6 @@ def _insufficient_snapshot(
         quality_status=QualityStatus.INSUFFICIENT_DATA,
         quality_flags=flags,
         derivatives_digest=derivatives_digest,
-        tradingview_digest=tradingview_digest,
-        sentiment_digest=sentiment_digest,
     )
     params = dict(INDICATOR_PARAMETERS)
     if extra_params:
@@ -1142,17 +963,10 @@ def build_analysis_snapshot(
     *,
     mtf_batches: Mapping[Timeframe, OhlcvBatch] | None = None,
     derivatives_context: DerivativesContext | None = None,
-    tradingview_packet: TradingViewPacket | None = None,
-    news_observations: Sequence[SentimentObservation] | None = None,
     cross_venue_derivatives: CrossVenueDerivativesSummary | None = None,
     order_flow: OrderFlowMetrics | None = None,
     use_available_time: bool = False,
-    dxy_candles: Sequence[MarketCandle] | None = None,
-    btc_candles: Sequence[MarketCandle] | None = None,
-    macro_context: MacroBenchmarkContext | None = None,
     positioning: PositioningPanel | None = None,
-    fear_greed: FearGreedObservation | None = None,
-    sentiment_diagnostics: SentimentPanelDiagnostics | None = None,
     maintenance_margin_rate: float | None = None,
     venue_max_leverage: float | None = None,
 ) -> AnalysisSnapshot:
@@ -1258,81 +1072,13 @@ def build_analysis_snapshot(
         if deriv_result.metrics is not None:
             deriv_digest = _compute_derivatives_digest(deriv_result.metrics)
 
-    tv_metrics: TradingViewMetrics | None = None
-    tv_digest: str | None = None
-    tv_flags: tuple[QualityFlag, ...] = ()
-    tv_notes: list[str] = []
-    if tradingview_packet is not None:
-        tv_avail = (
-            tradingview_packet.available_time
-            if use_available_time
-            else tradingview_packet.candle_close_time
-        )
-        if tradingview_packet.candle_close_time > as_of or tv_avail > as_of:
-            tv_notes.append(
-                "Paket TradingView ai-agent-lens/v1 diabaikan karena melampaui as_of "
-                "(anti-lookahead)."
-            )
-        elif (
-            tradingview_packet.canonical_symbol != batch.canonical_symbol
-            or tradingview_packet.market_type is not batch.metadata.market_type
-        ):
-            tv_flags = (QualityFlag.SYMBOL_MISMATCH,)
-            tv_notes.append(
-                "Simbol atau tipe pasar paket TradingView tidak cocok dengan batch bursa."
-            )
-        else:
-            tv_cmp = compare_packet_with_exchange_candles(
-                tradingview_packet,
-                batch.candles,
-                as_of=as_of,
-                use_available_time=use_available_time,
-            )
-            tv_flags = tv_cmp.quality_flags
-            tv_notes.extend(tv_cmp.limitations)
-            tv_metrics = TradingViewMetrics(
-                schema_version=tradingview_packet.schema_version,
-                attribution_commit=tradingview_packet.attribution_commit,
-                idempotency_key=tradingview_packet.idempotency_key,
-                venue=tradingview_packet.venue,
-                canonical_symbol=tradingview_packet.canonical_symbol,
-                provider_symbol=tradingview_packet.provider_symbol,
-                market_type=tradingview_packet.market_type,
-                timeframe=tradingview_packet.timeframe,
-                event_type=tradingview_packet.event_type.value,
-                candle_close_time=tradingview_packet.candle_close_time,
-                tv_close=tradingview_packet.close,
-                exchange_close=tv_cmp.exchange_close,
-                max_deviation_bps=tv_cmp.max_deviation_bps,
-                rule_score=tradingview_packet.rule_score,
-                rule_label=tradingview_packet.rule_label,
-                is_probabilistic=False,
-            )
-            tv_digest = _compute_tradingview_digest(tv_metrics)
-
-    sent_metrics: SentimentMetrics | None = None
-    sent_digest: str | None = None
-    if news_observations:
-        sent_metrics = aggregate_sentiment(
-            news_observations,
-            canonical_symbol=batch.canonical_symbol,
-            as_of=as_of,
-        )
-        if sent_metrics is not None:
-            sent_digest = _compute_sentiment_digest(sent_metrics)
-            extra_params["sentiment_window_hours"] = sent_metrics.window_hours
-
-    combined_notes = (
-        *(deriv_result.limitations if deriv_result is not None else ()),
-        *tv_notes,
-    )
+    combined_notes = (*(deriv_result.limitations if deriv_result is not None else ()),)
     merged_flags = tuple(
         dict.fromkeys(
             [
                 *batch.quality_flags,
                 *ind_result.quality_flags,
                 *(deriv_result.quality_flags if deriv_result is not None else ()),
-                *tv_flags,
             ]
         )
     )
@@ -1347,8 +1093,6 @@ def build_analysis_snapshot(
             extra_notes=combined_notes,
             extra_params=extra_params,
             derivatives_digest=deriv_digest,
-            tradingview_digest=tv_digest,
-            sentiment_digest=sent_digest,
         )
 
     recent_events, latest_sh, latest_sl, latest_fb = _select_recent_events(
@@ -1357,19 +1101,6 @@ def build_analysis_snapshot(
     )
     smc = analyze_smc(batch.candles, structure=structure)
     actual_order_flow = order_flow or compute_closed_candle_orderflow(batch.candles)
-    if macro_context is None:
-        macro_context = build_macro_benchmark_context(
-            target_candles=batch.candles,
-            target_canonical_symbol=batch.canonical_symbol,
-            as_of=as_of,
-            dxy_candles=dxy_candles,
-            btc_candles=btc_candles,
-            derivatives=deriv_result.metrics if deriv_result is not None else None,
-            order_flow=actual_order_flow,
-        )
-    macro_digest: str | None = None
-    if macro_context is not None:
-        macro_digest = _compute_macro_digest(macro_context)
 
     trade_setup = build_trade_setup(
         metrics=ind_result.metrics,
@@ -1377,14 +1108,12 @@ def build_analysis_snapshot(
         structure=structure,
         smc=smc,
         derivatives=deriv_result.metrics if deriv_result is not None else None,
-        sentiment=sent_metrics,
         primary_timeframe=batch.timeframe,
         ltf_candles=ltf_15m_candles,
         micro_candles=micro_5m_candles,
         htf_candles_by_tf=htf_candles_by_tf or None,
         as_of=as_of,
         use_available_time=use_available_time,
-        macro_context=macro_context,
         maintenance_margin_rate=maintenance_margin_rate,
         venue_max_leverage=venue_max_leverage,
     )
@@ -1404,13 +1133,10 @@ def build_analysis_snapshot(
         derivatives=deriv_result.metrics if deriv_result is not None else None,
         smc=smc,
         trade_setup=trade_setup,
-        tradingview=tv_metrics,
-        sentiment=sent_metrics,
         order_flow=actual_order_flow,
         cross_venue_derivatives=cross_venue_derivatives,
         statistics=statistical_metrics,
         volatility_percentile=volatility_regime_result.percentile,
-        macro_context=macro_context,
     )
 
     recent_cutoff = as_of - 10 * batch.timeframe.duration
@@ -1423,8 +1149,6 @@ def build_analysis_snapshot(
         fact_ids_by_key=fact_ids_by_key,
         derivatives=deriv_result.metrics if deriv_result is not None else None,
         smc=smc,
-        tradingview=tv_metrics,
-        sentiment=sent_metrics,
     )
 
     snap_id = _compute_snapshot_id(
@@ -1440,9 +1164,6 @@ def build_analysis_snapshot(
         quality_status=final_status,
         quality_flags=merged_flags,
         derivatives_digest=deriv_digest,
-        tradingview_digest=tv_digest,
-        sentiment_digest=sent_digest,
-        macro_digest=macro_digest,
     )
     params = dict(INDICATOR_PARAMETERS)
     params.update(STATISTICS_PARAMETERS)
@@ -1455,51 +1176,6 @@ def build_analysis_snapshot(
         as_of=as_of,
         use_available_time=use_available_time,
     )
-    resolved_sent_diag = sentiment_diagnostics
-    if resolved_sent_diag is None:
-        if positioning is None:
-            pos_status = SentimentSourceStatus(available=False, reason="not_wired")
-        elif positioning.status == "UNAVAILABLE":
-            pos_status = SentimentSourceStatus(
-                available=False,
-                reason=positioning.reason_code or "no_data",
-                detail=positioning.note,
-            )
-        elif positioning.status == "WARMING_UP":
-            pos_status = SentimentSourceStatus(
-                available=True,
-                reason="insufficient_history",
-                detail=(
-                    f"{positioning.observation_count} bars / {positioning.history_days:.1f}d < 7d"
-                ),
-            )
-        else:
-            pos_status = SentimentSourceStatus(available=True)
-
-        fg_status = (
-            SentimentSourceStatus(available=True)
-            if fear_greed is not None
-            else SentimentSourceStatus(available=False, reason="not_wired")
-        )
-
-        if sent_metrics is not None:
-            news_status = SentimentSourceStatus(available=True)
-        elif news_observations is None:
-            news_status = SentimentSourceStatus(available=False, reason="not_wired")
-        elif any(obs.available_time.astimezone(UTC) > as_of for obs in news_observations):
-            news_status = SentimentSourceStatus(
-                available=False,
-                reason="not_yet_available",
-                detail="observasi berita tersedia setelah as_of",
-            )
-        else:
-            news_status = SentimentSourceStatus(available=False, reason="no_data")
-
-        resolved_sent_diag = SentimentPanelDiagnostics(
-            positioning=pos_status,
-            fear_greed=fg_status,
-            news=news_status,
-        )
 
     return AnalysisSnapshot(
         snapshot_id=snap_id,
@@ -1517,15 +1193,10 @@ def build_analysis_snapshot(
         derivatives=deriv_result.metrics if deriv_result is not None else None,
         smc=smc,
         mtf_overview=mtf_overview,
-        tradingview=tv_metrics,
-        sentiment=sent_metrics,
         trade_setup=trade_setup,
         order_flow=actual_order_flow,
         cross_venue_derivatives=cross_venue_derivatives,
-        macro_context=macro_context,
         positioning=positioning,
-        fear_greed=fear_greed,
-        sentiment_diagnostics=resolved_sent_diag,
         facts=facts,
         regime=regime,
         market_structure=structure.market_structure,
@@ -1596,14 +1267,10 @@ class AnalysisService:
         derivatives_provider: DerivativesLiquidityProvider | None = None,
         derivatives_repository: DerivativesRepository | None = None,
         setup_repository: SetupLogRepository | None = None,
-        tradingview_repository: TradingViewRepository | None = None,
-        news_repository: NewsRepository | None = None,
         bybit_provider: BybitDerivativesProvider | None = None,
         shadow_engine: ShadowInferenceEngine | None = None,
         prediction_repository: ModelPredictionRepository | None = None,
-        dxy_provider: DxyMarketDataProvider | None = None,
         contract_stats_repository: ContractStatsRepository | None = None,
-        fear_greed_repository: FearGreedRepository | None = None,
         risk_tiers_client: GateRiskTiersClient | None = None,
         default_position_notional_usdt: float = 1_000.0,
         resample_from: Timeframe | None = None,
@@ -1616,13 +1283,9 @@ class AnalysisService:
         self._bybit_provider = bybit_provider
         self._derivatives_repository = derivatives_repository
         self._setup_repository = setup_repository
-        self._tradingview_repository = tradingview_repository
-        self._news_repository = news_repository
         self._shadow_engine = shadow_engine
         self._prediction_repository = prediction_repository
-        self._dxy_provider = dxy_provider
         self._contract_stats_repository = contract_stats_repository
-        self._fear_greed_repository = fear_greed_repository
         self._risk_tiers_client = risk_tiers_client
         self._default_position_notional_usdt = max(0.0, float(default_position_notional_usdt))
         self._resample_from = resample_from
@@ -2119,109 +1782,7 @@ class AnalysisService:
             except Exception:
                 cross_venue = None
 
-        tv_packet: TradingViewPacket | None = None
-        if self._tradingview_repository is not None and primary_ok and primary.candles:
-            tv_packet = self._tradingview_repository.load_latest_packet(
-                venue=primary.metadata.venue,
-                canonical_symbol=mapping.canonical_symbol,
-                market_type=primary.metadata.market_type,
-                timeframe=timeframe,
-                end_available_time=primary.candles[-1].close_time,
-            )
-
-        news_observations: tuple[SentimentObservation, ...] | None = None
-        news_status = SentimentSourceStatus(available=False, reason="not_wired")
-        if self._news_repository is not None and primary_ok and primary.candles:
-            primary_as_of = primary.candles[-1].close_time
-            spot_symbol_key = f"{mapping.base}/USDT"
-            try:
-                news_observations = self._news_repository.load_observations(
-                    canonical_symbol=mapping.canonical_symbol,
-                    start_available_time=primary_as_of - timedelta(hours=24),
-                    end_available_time=primary_as_of,
-                )
-                if not news_observations and spot_symbol_key != mapping.canonical_symbol:
-                    news_observations = self._news_repository.load_observations(
-                        canonical_symbol=spot_symbol_key,
-                        start_available_time=primary_as_of - timedelta(hours=24),
-                        end_available_time=primary_as_of,
-                    )
-                if news_observations:
-                    agg_check = aggregate_sentiment(
-                        news_observations,
-                        canonical_symbol=mapping.canonical_symbol,
-                        as_of=primary_as_of,
-                    )
-                    if agg_check is not None:
-                        news_status = SentimentSourceStatus(available=True)
-                    else:
-                        news_status = SentimentSourceStatus(
-                            available=False,
-                            reason="not_yet_available",
-                            detail="observasi berita belum memenuhi syarat waktu/skor pada as_of",
-                        )
-                else:
-                    future_probe = self._news_repository.load_observations(
-                        canonical_symbol=mapping.canonical_symbol,
-                        start_available_time=primary_as_of,
-                        limit=1,
-                    )
-                    if not future_probe and spot_symbol_key != mapping.canonical_symbol:
-                        future_probe = self._news_repository.load_observations(
-                            canonical_symbol=spot_symbol_key,
-                            start_available_time=primary_as_of,
-                            limit=1,
-                        )
-                    if future_probe:
-                        news_status = SentimentSourceStatus(
-                            available=False,
-                            reason="not_yet_available",
-                            detail="berita tersedia setelah waktu as_of",
-                        )
-                    else:
-                        news_status = SentimentSourceStatus(available=False, reason="no_data")
-            except Exception as exc:
-                logger.warning("News repository query failed for %s: %s", effective_symbol, exc)
-                news_observations = None
-                news_status = SentimentSourceStatus(
-                    available=False,
-                    reason="error",
-                    detail=type(exc).__name__,
-                )
-
-        dxy_candles: tuple[MarketCandle, ...] | None = None
-        if self._dxy_provider is not None and primary_ok and primary.candles:
-            try:
-                dxy_candles = await self._dxy_provider.get_dxy_candles(
-                    timeframe,
-                    limit=100,
-                    now=primary.candles[-1].close_time,
-                )
-            except Exception:
-                dxy_candles = None
-
-        btc_candles: tuple[MarketCandle, ...] | None = None
-        if "BTC" not in mapping.canonical_symbol.upper() and primary_ok:
-            try:
-                if self._can_resample(timeframe):
-                    btc_batches, _, _ = await self._fetch_timeframe_bundle(
-                        "BTC/USDT:USDT",
-                        [(timeframe, limit)],
-                    )
-                    btc_batch = btc_batches[timeframe]
-                else:
-                    btc_batch = await pinned_provider.get_closed_ohlcv(
-                        "BTC/USDT:USDT",
-                        timeframe,
-                        limit=limit,
-                    )
-                if btc_batch.candles:
-                    btc_candles = btc_batch.candles
-            except Exception:
-                btc_candles = None
-
         positioning_panel: PositioningPanel | None = None
-        pos_status = SentimentSourceStatus(available=False, reason="not_wired")
         if self._contract_stats_repository is not None and primary_ok and primary.candles:
             primary_as_of = primary.candles[-1].close_time
             win_start = primary_as_of - timedelta(days=30)
@@ -2268,75 +1829,11 @@ class AnalysisService:
                         as_of=primary_as_of,
                         use_available_time=True,
                     )
-
-                if positioning_panel.status == "UNAVAILABLE":
-                    pos_status = SentimentSourceStatus(
-                        available=False,
-                        reason=positioning_panel.reason_code or "no_data",
-                        detail=positioning_panel.note,
-                    )
-                elif positioning_panel.status == "WARMING_UP":
-                    pos_status = SentimentSourceStatus(
-                        available=True,
-                        reason="insufficient_history",
-                        detail=(
-                            f"{positioning_panel.observation_count} bars / "
-                            f"{positioning_panel.history_days:.1f}d < 7d"
-                        ),
-                    )
-                else:
-                    pos_status = SentimentSourceStatus(available=True)
             except Exception as exc:
                 logger.warning(
                     "Contract stats repository query failed for %s: %s", effective_symbol, exc
                 )
                 positioning_panel = None
-                pos_status = SentimentSourceStatus(
-                    available=False,
-                    reason="error",
-                    detail=type(exc).__name__,
-                )
-
-        fear_greed_obs: FearGreedObservation | None = None
-        fg_status = SentimentSourceStatus(available=False, reason="not_wired")
-        if self._fear_greed_repository is not None and primary_ok and primary.candles:
-            primary_as_of = primary.candles[-1].close_time
-            try:
-                fg_rows = self._fear_greed_repository.load_observations(
-                    source="alternative.me",
-                    end_available_time=primary_as_of,
-                    limit=1,
-                )
-                if fg_rows:
-                    fear_greed_obs = fg_rows[-1]
-                    fg_status = SentimentSourceStatus(available=True)
-                else:
-                    any_fg = self._fear_greed_repository.load_observations(
-                        source="alternative.me",
-                        limit=1,
-                    )
-                    if any_fg:
-                        fg_status = SentimentSourceStatus(
-                            available=False,
-                            reason="not_yet_available",
-                            detail="data Fear & Greed tersedia setelah waktu as_of",
-                        )
-                    else:
-                        fg_status = SentimentSourceStatus(available=False, reason="no_data")
-            except Exception as exc:
-                logger.warning("Fear & Greed repository query failed: %s", exc)
-                fear_greed_obs = None
-                fg_status = SentimentSourceStatus(
-                    available=False,
-                    reason="error",
-                    detail=type(exc).__name__,
-                )
-
-        sent_diag = SentimentPanelDiagnostics(
-            positioning=pos_status,
-            fear_greed=fg_status,
-            news=news_status,
-        )
 
         mmr_rate: float | None = None
         venue_max_lev: float | None = None
@@ -2350,14 +1847,8 @@ class AnalysisService:
             primary,
             mtf_batches=mtf_batches,
             derivatives_context=derivatives_context,
-            tradingview_packet=tv_packet,
-            news_observations=news_observations,
             cross_venue_derivatives=cross_venue,
-            dxy_candles=dxy_candles,
-            btc_candles=btc_candles,
             positioning=positioning_panel,
-            fear_greed=fear_greed_obs,
-            sentiment_diagnostics=sent_diag,
             maintenance_margin_rate=mmr_rate,
             venue_max_leverage=venue_max_lev,
         )
@@ -2366,7 +1857,6 @@ class AnalysisService:
             record, summary = self._shadow_engine.predict_for_snapshot(
                 snapshot,
                 primary.candles,
-                sentiment_observations=news_observations,
                 use_available_time=True,
             )
             if summary is not None:
@@ -2493,37 +1983,7 @@ class AnalysisService:
                         is_primary=False,
                     )
 
-        tv_packet: TradingViewPacket | None = None
-        if self._tradingview_repository is not None and stored.tradingview is not None:
-            candidates = self._tradingview_repository.load_packets(
-                venue=stored.tradingview.venue,
-                canonical_symbol=stored.tradingview.canonical_symbol,
-                market_type=stored.tradingview.market_type,
-                timeframe=stored.tradingview.timeframe,
-                end_available_time=stored.as_of,
-                limit=50,
-            )
-            tv_packet = next(
-                (
-                    pkt
-                    for pkt in candidates
-                    if pkt.idempotency_key == stored.tradingview.idempotency_key
-                ),
-                None,
-            )
-
-        news_observations: tuple[SentimentObservation, ...] | None = None
-        if self._news_repository is not None and stored.sentiment is not None:
-            news_observations = self._news_repository.load_observations(
-                canonical_symbol=stored.canonical_symbol,
-                start_available_time=stored.as_of - timedelta(hours=stored.sentiment.window_hours),
-                end_available_time=stored.as_of,
-            )
-
         return build_analysis_snapshot(
             primary_batch,
             mtf_batches=mtf_batches,
-            tradingview_packet=tv_packet,
-            news_observations=news_observations,
-            macro_context=stored.macro_context,
         )

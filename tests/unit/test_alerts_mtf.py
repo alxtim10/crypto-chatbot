@@ -484,10 +484,9 @@ def _make_mtf_snapshot(
 
 def test_screener_yaml_mtf_schema_and_params_sha256_sensitivity() -> None:
     cfg = load_screener_config("config/screener.yaml")
-    # Active strategy in config/screener.yaml is scalp_v1 (SC-01); swing MTF is kept in code
-    assert cfg.is_scalp_mode is True
+    assert cfg.strategy == "v3"
     assert cfg.is_mtf_mode is False
-    assert cfg.cadence_minutes == 5
+    assert cfg.cadence_minutes == 15
     assert cfg.effective_dead_man_minutes == 15.0
 
     # Switching strategy -> swing_mtf re-enables legacy MTF flow without code changes
@@ -495,11 +494,11 @@ def test_screener_yaml_mtf_schema_and_params_sha256_sensitivity() -> None:
     assert swing_cfg.is_mtf_mode is True
     assert swing_cfg.mtf_timeframes is not None
     assert swing_cfg.mtf_timeframes.bias == (Timeframe.H4, Timeframe.H1)
-    assert swing_cfg.mtf_timeframes.setup is Timeframe.M15
-    assert swing_cfg.mtf_timeframes.confirm is Timeframe.M5
-    assert swing_cfg.setup_expiry_minutes == 90
+    assert swing_cfg.mtf_timeframes.setup is Timeframe.H4
+    assert swing_cfg.mtf_timeframes.confirm is Timeframe.M15
+    assert swing_cfg.setup_expiry_minutes == 240
     assert swing_cfg.cooldown_for(Timeframe.M15) == timedelta(hours=2)
-    assert swing_cfg.dead_man_hours == 1.0
+    assert swing_cfg.dead_man_hours == 4.0
 
     # params_sha256 includes MTF engine version + screener.yaml + universe.txt
     sha_a = compute_active_params_sha256(screener_config=swing_cfg, universe=("BTC/USDT:USDT",))
@@ -558,6 +557,7 @@ async def test_mtf_armed_to_ready_and_idempotent_run_id() -> None:
             return snap, batches
 
     cfg = ScreenerConfig(
+        strategy="swing_mtf",
         mtf_timeframes=MtfTimeframesConfig(
             bias=(Timeframe.H4, Timeframe.H1),
             setup=Timeframe.M15,
@@ -670,6 +670,7 @@ async def test_mtf_armed_setup_expires_and_records_shadow_expired() -> None:
             return snap, batches
 
     cfg = ScreenerConfig(
+        strategy="swing_mtf",
         mtf_timeframes=MtfTimeframesConfig(),
         timeframes=(Timeframe.M15,),
         setup_expiry_minutes=90,
@@ -756,6 +757,7 @@ async def test_mtf_missing_regime_reports_stage_data_and_never_unknown() -> None
             return snap, batches
 
     cfg = ScreenerConfig(
+        strategy="swing_mtf",
         mtf_timeframes=MtfTimeframesConfig(),
         timeframes=(Timeframe.M15,),
         quiet_hours_wib=QuietHoursWib(enabled=False),
@@ -803,6 +805,7 @@ async def test_mtf_mixed_venue_prevention_and_digest_stage_breakdown() -> None:
 
     svc = AnalysisService(provider=_MixedProvider())  # type: ignore[arg-type]
     cfg = ScreenerConfig(
+        strategy="swing_mtf",
         mtf_timeframes=MtfTimeframesConfig(),
         timeframes=(Timeframe.M15,),
         quiet_hours_wib=QuietHoursWib(enabled=False),
@@ -876,7 +879,7 @@ def test_freeze_params_hash_matches_alerts_run_and_enforces_mismatch(
     universe = load_universe(cfg.effective_universe_path)
 
     artifact = freeze_variant_params(
-        "scalp_v1",
+        "v3",
         output_path=frozen_file,
         screener_config=cfg,
         universe=universe,
@@ -885,7 +888,6 @@ def test_freeze_params_hash_matches_alerts_run_and_enforces_mismatch(
 
     assert artifact.params_sha256 == alerts_sha
     assert artifact.setup_params_sha256 is not None
-    assert artifact.mtf_engine_version == "scalp-v1.0"
     assert artifact.screener_config_sha256 is not None
     assert artifact.universe_sha256 is not None
 
@@ -895,11 +897,9 @@ def test_freeze_params_hash_matches_alerts_run_and_enforces_mismatch(
     # Verify CLI `_run_alerts` refuses with exit code 2 when frozen_params.json mismatches
     drifted_file = Path(tmp_path) / "drifted_frozen.json"
     freeze_variant_params(
-        "scalp_v1",
+        "v3",
         output_path=drifted_file,
-        screener_config=cfg.model_copy(
-            update={"scalp": cfg.scalp.model_copy(update={"max_hold_bars_5m": 12})}
-        ),
+        screener_config=cfg.model_copy(update={"setup_expiry_minutes": 120}),
         universe=universe,
     )
 

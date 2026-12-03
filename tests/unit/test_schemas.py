@@ -7,20 +7,15 @@ import pytest
 from pydantic import ValidationError
 
 from crypto_chatbot.schemas import (
-    AnalysisResponse,
     AnalysisSnapshot,
-    AnalyzeCommandArgs,
-    CompareCommandArgs,
     Fact,
     FactorDirection,
     FactorItem,
     InputRange,
-    LlmAnalysisNarration,
     MarketCandle,
     MarketStructure,
     MarketType,
     MtfRsiAlignment,
-    NarrationStatus,
     ProviderMetadata,
     QualityFlag,
     QualityStatus,
@@ -29,8 +24,6 @@ from crypto_chatbot.schemas import (
     StructureEventType,
     TechnicalMetrics,
     Timeframe,
-    WatchlistAction,
-    WatchlistCommandArgs,
 )
 
 WIB = timezone(timedelta(hours=7))
@@ -308,108 +301,6 @@ def test_factor_item_cannot_be_probabilistic() -> None:
                 "is_probabilistic": True,
             }
         )
-
-
-def test_llm_narration_and_analysis_response_round_trip() -> None:
-    snapshot = _valid_snapshot()
-    narration = LlmAnalysisNarration(
-        summary="Harga terakhir {F1} berada di atas EMA 200 ({F2}).",
-        supporting_factors=("Harga di atas EMA 200 ({F2}).",),
-        contradicting_factors=(),
-        bullish_scenario="Selama bertahan di atas {F2}, tren naik tetap terjaga.",
-        bearish_scenario="Penutupan kembali di bawah {F2} melemahkan struktur saat ini.",
-        limitations=("Data berasal dari Binance spot saja.",),
-        fact_ids=("F1", "F2"),
-    )
-    response = AnalysisResponse(
-        snapshot=snapshot,
-        narration_status=NarrationStatus.GENERATED,
-        narration=narration,
-    )
-
-    assert AnalysisResponse.model_validate_json(response.model_dump_json()) == response
-
-
-def test_llm_narration_rejects_market_condition_and_undeclared_placeholders() -> None:
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        LlmAnalysisNarration.model_validate(
-            {
-                "summary": "Ringkasan {F1}.",
-                "market_condition": "TRENDING_UP",
-                "bullish_scenario": "Skenario naik.",
-                "bearish_scenario": "Skenario turun.",
-                "fact_ids": ["F1"],
-            }
-        )
-
-    with pytest.raises(ValidationError, match="fact_ids"):
-        LlmAnalysisNarration(
-            summary="Harga {F1} dan EMA {F2}.",
-            bullish_scenario="Skenario naik.",
-            bearish_scenario="Skenario turun.",
-            fact_ids=("F1",),
-        )
-
-
-def test_analysis_response_rejects_unknown_snapshot_fact_id() -> None:
-    snapshot = _valid_snapshot()
-    narration = LlmAnalysisNarration(
-        summary="Harga {F9}.",
-        bullish_scenario="Skenario naik.",
-        bearish_scenario="Skenario turun.",
-        fact_ids=("F9",),
-    )
-    with pytest.raises(ValidationError, match="unknown snapshot fact_ids"):
-        AnalysisResponse(
-            snapshot=snapshot,
-            narration_status=NarrationStatus.GENERATED,
-            narration=narration,
-        )
-
-
-def test_command_argument_schemas() -> None:
-    analyze = AnalyzeCommandArgs(symbol="btc", timeframe="4H")  # type: ignore[arg-type]
-    assert analyze.symbol == "BTC/USDT:USDT"
-    assert analyze.timeframe is Timeframe.H4
-    assert AnalyzeCommandArgs.model_validate_json(analyze.model_dump_json()) == analyze
-
-    compare = CompareCommandArgs(symbols=("btc", "ETH/USDT"), timeframe="1d")  # type: ignore[arg-type]
-    assert compare.symbols == ("BTC/USDT:USDT", "ETH/USDT:USDT")
-    assert compare.timeframe is Timeframe.D1
-    assert CompareCommandArgs.model_validate_json(compare.model_dump_json()) == compare
-
-    wl_add = WatchlistCommandArgs(action="ADD", symbol="sol")  # type: ignore[arg-type]
-    assert wl_add.action is WatchlistAction.ADD
-    assert wl_add.symbol == "SOL/USDT:USDT"
-    assert WatchlistCommandArgs.model_validate_json(wl_add.model_dump_json()) == wl_add
-
-    wl_list = WatchlistCommandArgs()
-    assert wl_list.action is WatchlistAction.LIST
-    assert wl_list.symbol is None
-
-    alt_m15 = AnalyzeCommandArgs(symbol="doge", timeframe="15m")  # type: ignore[arg-type]
-    assert alt_m15.symbol == "DOGE/USDT:USDT"
-    assert alt_m15.timeframe is Timeframe.M15
-
-
-@pytest.mark.parametrize(
-    ("cls", "kwargs"),
-    [
-        (AnalyzeCommandArgs, {"symbol": "BTC spot", "timeframe": "4h"}),
-        (AnalyzeCommandArgs, {"symbol": "BTC", "timeframe": "5m"}),
-        (AnalyzeCommandArgs, {"symbol": "BTC/EUR", "timeframe": "4h"}),
-        (CompareCommandArgs, {"symbols": ("BTC", "BTC/USDT:USDT"), "timeframe": "1d"}),
-        (CompareCommandArgs, {"symbols": ("BTC",), "timeframe": "1d"}),
-        (WatchlistCommandArgs, {"action": "add"}),
-        (WatchlistCommandArgs, {"action": "list", "symbol": "BTC"}),
-    ],
-)
-def test_command_argument_schemas_reject_invalid_inputs(
-    cls: type[AnalyzeCommandArgs | CompareCommandArgs | WatchlistCommandArgs],
-    kwargs: dict[str, Any],
-) -> None:
-    with pytest.raises(ValidationError):
-        cls.model_validate(kwargs)
 
 
 def test_technical_metrics_permits_negative_lower_bands_for_hyper_volatile_assets() -> None:

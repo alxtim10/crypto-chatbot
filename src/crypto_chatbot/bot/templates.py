@@ -26,7 +26,6 @@ from crypto_chatbot.schemas.market import (
     Timeframe,
     format_trading_style_label,
 )
-from crypto_chatbot.schemas.news import SentimentLabel
 from crypto_chatbot.storage.repositories import (
     ForgetResult,
     StoredMessage,
@@ -67,12 +66,6 @@ DEALING_ZONE_LABELS: dict[DealingZone, str] = {
     DealingZone.EQUILIBRIUM: "Equilibrium",
     DealingZone.PREMIUM: "Premium",
     DealingZone.ABOVE_RANGE: "Above Range",
-}
-
-SENTIMENT_LABELS: dict[SentimentLabel, str] = {
-    SentimentLabel.POSITIVE: "Positif",
-    SentimentLabel.NEGATIVE: "Negatif",
-    SentimentLabel.NEUTRAL: "Netral",
 }
 
 SETUP_STATUS_LABELS: dict[SetupStatus, str] = {
@@ -175,59 +168,6 @@ def _bold(text: str, html_mode: bool) -> str:
     return f"<b>{escaped}</b>" if html_mode else escaped
 
 
-def _append_sentiment_lines(
-    lines: list[str],
-    snapshot: AnalysisSnapshot,
-    *,
-    html_mode: bool,
-    max_sources: int = 3,
-) -> None:
-    sent = snapshot.sentiment
-    if sent is None:
-        return
-    dom = format_enum_label(SENTIMENT_LABELS, sent.dominant_label)
-    score_fact = next(
-        (f for f in snapshot.facts if f.label == "Skor sentimen berita 24h (bukan probabilitas)"),
-        None,
-    )
-    conf_fact = next(
-        (f for f in snapshot.facts if f.label == "Confidence sentimen berita 24h"),
-        None,
-    )
-    score_tok = _fmt_fact(score_fact) or format_indonesian_number(
-        sent.net_sentiment_score, 2, signed=True
-    )
-    conf_tok = _fmt_fact(conf_fact) or (
-        f"{format_indonesian_number(sent.mean_confidence * 100.0, 1)}%"
-    )
-    lines.append("")
-    lines.append(
-        _bold(
-            f"Sentimen Berita {sent.window_hours}h (Bukan Probabilitas — {sent.model_version})",
-            html_mode,
-        )
-    )
-    lines.append(
-        _esc(
-            f"- Ringkasan: {dom} | skor: {score_tok} | confidence: {conf_tok} "
-            f"| artikel unik: {sent.article_count} "
-            f"(+{sent.positive_count}/-{sent.negative_count}/={sent.neutral_count})",
-            html_mode,
-        )
-    )
-    for src in sent.sources[:max_sources]:
-        pub_esc = _esc(src.publisher, html_mode)
-        title_esc = _esc(src.title, html_mode)
-        if html_mode:
-            href = html.escape(src.canonical_url, quote=True)
-            lines.append(
-                f'- Sumber: <a href="{href}">{pub_esc}</a> — {title_esc} '
-                f"({src.sentiment_label.value})"
-            )
-        else:
-            lines.append(f"- Sumber: {src.publisher} — {src.title} ({src.canonical_url})")
-
-
 def _append_ml_prediction_lines(
     lines: list[str],
     snapshot: AnalysisSnapshot,
@@ -315,111 +255,6 @@ def _append_positioning_lines(
     lines.append(_esc("- " + " | ".join(parts), html_mode))
     if pos.note:
         lines.append(_esc(f"- Catatan: {pos.note}", html_mode))
-
-
-def _append_composite_sentiment_panel(
-    lines: list[str],
-    snapshot: AnalysisSnapshot,
-    *,
-    html_mode: bool,
-) -> None:
-    """Render unified S-04 Sentimen panel with BACKTESTED / CONTEXT_ONLY / FORWARD_ONLY tags."""
-    has_funding = snapshot.derivatives is not None and snapshot.derivatives.funding_rate is not None
-    has_pos = snapshot.positioning is not None
-    has_fg = snapshot.fear_greed is not None
-    has_news = snapshot.sentiment is not None
-    if not (has_funding or has_pos or has_fg or has_news):
-        return
-
-    lines.append("")
-    lines.append(_bold("Panel Sentimen (Komposit Multi-Sumber — Bukan Probabilitas)", html_mode))
-
-    diag = snapshot.sentiment_diagnostics
-
-    # 1. Positioning: BACKTESTED (funding 8h D-07) + FORWARD_ONLY (contract_stats S-01)
-    if (
-        has_funding
-        and snapshot.derivatives is not None
-        and snapshot.derivatives.funding_rate is not None
-    ):
-        fr_pct = format_indonesian_number(snapshot.derivatives.funding_rate * 100.0, 4, signed=True)
-        lines.append(_esc(f"- Positioning Funding 8h [BACKTESTED]: {fr_pct}%", html_mode))
-    if snapshot.positioning is not None:
-        pos = snapshot.positioning
-        pos_tag = pos.parity_mode
-        if pos.status == "UNAVAILABLE":
-            pos_reason = (
-                pos.reason_code
-                or (diag.positioning.reason if diag is not None else None)
-                or "no_data"
-            )
-            lines.append(
-                _esc(
-                    f"- Positioning Derivatif [{pos_tag}]: UNAVAILABLE (reason={pos_reason})",
-                    html_mode,
-                )
-            )
-        else:
-            if pos.status == "WARMING_UP":
-                status_str = f"insufficient_history ({pos.observation_count} bars)"
-            else:
-                status_str = f"status={pos.status}"
-            p_parts = [status_str]
-            if pos.top_lsr_account is not None:
-                p_parts.append(f"Top L/S={format_indonesian_number(pos.top_lsr_account, 2)}")
-            if pos.lsr_taker is not None:
-                p_parts.append(f"Taker L/S={format_indonesian_number(pos.lsr_taker, 2)}")
-            if pos.oi_24h_delta_pct is not None:
-                p_parts.append(
-                    f"OI 24h={format_indonesian_number(pos.oi_24h_delta_pct, 2, signed=True)}%"
-                )
-            lines.append(
-                _esc(f"- Positioning Derivatif [{pos_tag}]: " + " | ".join(p_parts), html_mode)
-            )
-    else:
-        pos_reason = (diag.positioning.reason if diag is not None else None) or "not_wired"
-        lines.append(
-            _esc(
-                f"- Positioning Derivatif [FORWARD_ONLY]: UNAVAILABLE (reason={pos_reason})",
-                html_mode,
-            )
-        )
-
-    # 2. Fear & Greed Index: CONTEXT_ONLY + Alternative.me attribution (S-02 / S-04)
-    if snapshot.fear_greed is not None:
-        fg = snapshot.fear_greed
-        lines.append(
-            _esc(
-                f"- Fear & Greed [CONTEXT_ONLY]: {fg.value}/100 ({fg.classification}) — "
-                "Sumber: Alternative.me Crypto Fear & Greed Index "
-                "(konteks rezim saja, bukan pemicu entry)",
-                html_mode,
-            )
-        )
-    else:
-        fg_reason = (diag.fear_greed.reason if diag is not None else None) or "not_wired"
-        lines.append(
-            _esc(f"- Fear & Greed [CONTEXT_ONLY]: UNAVAILABLE (reason={fg_reason})", html_mode)
-        )
-
-    # 3. News tone & count: FORWARD_ONLY (S-03 / S-04)
-    if snapshot.sentiment is not None:
-        sent = snapshot.sentiment
-        dom = format_enum_label(SENTIMENT_LABELS, sent.dominant_label)
-        sc = format_indonesian_number(sent.net_sentiment_score, 2, signed=True)
-        lines.append(
-            _esc(
-                f"- Berita {sent.window_hours}h [FORWARD_ONLY]: {dom} | skor={sc} "
-                f"| artikel={sent.article_count} "
-                f"(+{sent.positive_count}/-{sent.negative_count}/={sent.neutral_count})",
-                html_mode,
-            )
-        )
-    else:
-        news_reason = (diag.news.reason if diag is not None else None) or "not_wired"
-        lines.append(
-            _esc(f"- Berita 24h [FORWARD_ONLY]: UNAVAILABLE (reason={news_reason})", html_mode)
-        )
 
 
 def render_deterministic_snapshot(
@@ -604,107 +439,8 @@ def render_deterministic_snapshot(
             lines.append(f"- Dispersi funding: {_esc(f_disp, html_mode)}")
             lines.append(f"- Spread mark price: {_esc(p_spr, html_mode)}")
 
-        if snapshot.macro_context is not None:
-            mc = snapshot.macro_context
-            lines.append("")
-            lines.append(_bold("Konteks Makro & Derivatif (DXY & BTC Benchmark)", html_mode))
-            lines.append(f"- Rezim posisi: {_esc(mc.positioning_regime.value.upper(), html_mode)}")
-            if mc.dxy is not None:
-                dxy = mc.dxy
-                dxy_closed_tag = " [FX Weekend/Tutup]" if dxy.is_weekend_or_closed else ""
-                corr_str = (
-                    format_indonesian_number(dxy.rolling_corr_20, 2, signed=True)
-                    if dxy.rolling_corr_20 is not None
-                    else "tidak tersedia"
-                )
-                lines.append(
-                    f"- US Dollar Index (DXY): {format_indonesian_number(dxy.last_close, 2)} "
-                    f"| tren: {_esc(dxy.trend.upper(), html_mode)} "
-                    f"| korelasi (20b): {_esc(corr_str, html_mode)} "
-                    f"| dampak: {_esc(dxy.macro_impact.upper(), html_mode)}"
-                    f"{_esc(dxy_closed_tag, html_mode)}"
-                )
-            if mc.btc_benchmark is not None and mc.btc_benchmark.leader_alignment != "self":
-                btc = mc.btc_benchmark
-                rs_str = (
-                    f"{format_indonesian_number(btc.relative_strength_20_pct, 2, signed=True)}%"
-                    if btc.relative_strength_20_pct is not None
-                    else "tidak tersedia"
-                )
-                beta_str = (
-                    format_indonesian_number(btc.rolling_beta_20, 2)
-                    if btc.rolling_beta_20 is not None
-                    else "tidak tersedia"
-                )
-                corr_btc_str = (
-                    format_indonesian_number(btc.rolling_corr_20, 2, signed=True)
-                    if btc.rolling_corr_20 is not None
-                    else "tidak tersedia"
-                )
-                lines.append(
-                    f"- Benchmark BTC: RS (20b): {_esc(rs_str, html_mode)} "
-                    f"| beta: {_esc(beta_str, html_mode)} "
-                    f"| korelasi: {_esc(corr_btc_str, html_mode)} "
-                    f"| keselarasan: {_esc(btc.leader_alignment.upper(), html_mode)}"
-                )
-
-        if snapshot.tradingview is not None:
-            tv = snapshot.tradingview
-            lines.append("")
-            lines.append(
-                _bold(
-                    "TradingView AI Agent Lens (ai-agent-lens/v1 — Bukan Probabilitas)", html_mode
-                )
-            )
-            lines.append(
-                f"- Sumber: TradingView {_esc(tv.provider_symbol, html_mode)} "
-                f"({tv.timeframe.value}) | event: {_esc(tv.event_type, html_mode)} "
-                f"| key: {_esc(tv.idempotency_key, html_mode)}"
-            )
-            if tv.rule_label or tv.rule_score is not None:
-                lbl = _esc(tv.rule_label or "-", html_mode)
-                lines.append(
-                    f"- Label aturan: {lbl} (commit {_esc(tv.attribution_commit[:12], html_mode)})"
-                )
-
-        if snapshot.sentiment is not None:
-            _append_sentiment_lines(lines, snapshot, html_mode=html_mode, max_sources=3)
-
         if snapshot.positioning is not None:
             _append_positioning_lines(lines, snapshot, html_mode=html_mode)
-
-        _append_composite_sentiment_panel(lines, snapshot, html_mode=html_mode)
-
-        if snapshot.prediction_markets is not None and snapshot.prediction_markets.observations:
-            pm = snapshot.prediction_markets
-            lines.append("")
-            lines.append(
-                _bold(
-                    "Konteks Pasar Prediksi (Harga Kontrak Tersirat — "
-                    "Bukan Probabilitas Menang Absolut)",
-                    html_mode,
-                )
-            )
-            for obs in pm.observations[:3]:
-                pct = format_indonesian_number(obs.implied_yes_prob * 100.0, 1)
-                vol_str = f"${format_indonesian_number(obs.volume_24h_usd, 0)}"
-                q_text = _esc(obs.question, html_mode)
-                v_name = obs.venue.upper()
-                if html_mode and obs.url:
-                    href = html.escape(obs.url, quote=True)
-                    lines.append(
-                        f'- <a href="{href}">{v_name}</a>: {q_text} → YES: {pct}% '
-                        f"(vol 24h: {vol_str})"
-                    )
-                else:
-                    lines.append(f"- [{v_name}] {q_text} → YES: {pct}% (vol 24h: {vol_str})")
-            lines.append(
-                _esc(
-                    "Peringatan: Harga kontrak mencerminkan dinamika taruhan & likuiditas pasar, "
-                    "bukan probabilitas kepastian statistik.",
-                    html_mode,
-                )
-            )
 
         if snapshot.smc is not None or snapshot.trade_setup is not None:
             lines.append("")
@@ -745,9 +481,6 @@ def render_deterministic_snapshot(
                         f"- Batas leverage teoretis referensi: {setup.max_theoretical_leverage}x"
                         f"{mmr_tag} (berdasarkan jarak SL + biaya + MMR)"
                     )
-                if setup.net_rr_blend is not None:
-                    blend_str = format_indonesian_number(setup.net_rr_blend, 2)
-                    lines.append(f"- Net R:R Blend (40/40/20, report-only): 1:{blend_str}")
 
         if snapshot.factors:
             lines.append("")
@@ -931,65 +664,6 @@ def render_compact_snapshot(
             v_tags = "/".join(v.upper() for v in cv.venues)
             lines.append(_esc(f"Lintas Venue ({v_tags}): " + " | ".join(cv_parts), html_mode))
 
-    if snapshot.tradingview is not None:
-        tv = snapshot.tradingview
-        tv_parts = [f"Event: {tv.event_type}"]
-        score_tok = _fmt_fact(by_label.get("Skor aturan TradingView (bukan probabilitas)"))
-        dev_tok = _fmt_fact(by_label.get("Deviasi harga TradingView vs bursa"))
-        if score_tok:
-            lbl = f" ({tv.rule_label})" if tv.rule_label else ""
-            tv_parts.append(f"Skor aturan: {score_tok}{lbl}")
-        if dev_tok:
-            tv_parts.append(f"Deviasi: {dev_tok}")
-        lines.append(
-            _esc("TradingView Lens (Bukan Probabilitas): " + " | ".join(tv_parts), html_mode)
-        )
-
-    if snapshot.sentiment is not None:
-        _append_sentiment_lines(lines, snapshot, html_mode=html_mode, max_sources=2)
-
-    if snapshot.prediction_markets is not None and snapshot.prediction_markets.observations:
-        pm = snapshot.prediction_markets
-        pm_parts: list[str] = []
-        if pm.macro_fomc_cut_prob is not None:
-            pm_parts.append(
-                f"FOMC Cut: {format_indonesian_number(pm.macro_fomc_cut_prob * 100.0, 0)}%"
-            )
-        if pm.crypto_upside_prob is not None:
-            pm_parts.append(
-                f"Target YES: {format_indonesian_number(pm.crypto_upside_prob * 100.0, 0)}%"
-            )
-        elif pm.observations:
-            top_obs = pm.observations[0]
-            pct_val = format_indonesian_number(top_obs.implied_yes_prob * 100.0, 0)
-            pm_parts.append(f"{top_obs.question[:20]}… {pct_val}%")
-        if pm_parts:
-            lines.append(_esc("Pasar Prediksi (Tersirat): " + " | ".join(pm_parts), html_mode))
-
-    if snapshot.macro_context is not None:
-        mc = snapshot.macro_context
-        macro_parts: list[str] = [f"Posisi: {mc.positioning_regime.value.upper()}"]
-        if mc.dxy is not None:
-            dxy_info = f"DXY: {mc.dxy.macro_impact.upper()}"
-            if mc.dxy.rolling_corr_20 is not None:
-                dxy_info += (
-                    f" (r={format_indonesian_number(mc.dxy.rolling_corr_20, 2, signed=True)})"
-                )
-            macro_parts.append(dxy_info)
-        if mc.btc_benchmark is not None and mc.btc_benchmark.leader_alignment != "self":
-            btc_info = "vs BTC: "
-            if mc.btc_benchmark.relative_strength_20_pct is not None:
-                rs_val = format_indonesian_number(
-                    mc.btc_benchmark.relative_strength_20_pct, 2, signed=True
-                )
-                btc_info += f"{rs_val}%"
-            if mc.btc_benchmark.rolling_beta_20 is not None:
-                btc_info += (
-                    f" (beta={format_indonesian_number(mc.btc_benchmark.rolling_beta_20, 2)})"
-                )
-            macro_parts.append(btc_info)
-        lines.append(_esc("Konteks Makro & Posisi: " + " | ".join(macro_parts), html_mode))
-
     if snapshot.positioning is not None:
         pos = snapshot.positioning
         pos_parts: list[str] = [f"Status: {pos.status}"]
@@ -1010,8 +684,6 @@ def render_compact_snapshot(
                 html_mode,
             )
         )
-
-    _append_composite_sentiment_panel(lines, snapshot, html_mode=html_mode)
 
     if len(snapshot.mtf_overview) >= 2:
         tf_chain = " → ".join(ov.timeframe.value for ov in snapshot.mtf_overview)
@@ -1274,44 +946,13 @@ def render_start_message() -> str:
 
 
 def render_help_message() -> str:
-    """Render Indonesian help message covering all supported MVP commands."""
+    """Render Indonesian help message for personal-mode v2.0 commands."""
     lines = [
-        "<b>Panduan Perintah</b>",
-        (
-            "- /analyze &lt;SIMBOL&gt; [scalp|intraday|swing|15m|1h|4h|1d] [detail] — contoh: "
-            "/analyze DOGE swing atau /analyze SUI scalp"
-        ),
-        (
-            "- /compare &lt;SIMBOL1&gt; &lt;SIMBOL2&gt; [SIMBOL3] "
-            "[scalp|intraday|swing|15m|1h|4h|1d] — contoh: /compare BTC ETH swing"
-        ),
-        (
-            "- /pine &lt;SIMBOL&gt; [scalp|intraday|swing|15m|1h|4h|1d] — "
-            "export TradingView Pine Script v6 untuk Entry, SL, TP, S/R, dan zona SMC"
-        ),
-        (
-            "- /scan [scalp|intraday|swing|15m|1h|4h|1d] — "
-            "pindai watchlist &amp; basket futures untuk cari setup READY"
-        ),
-        (
-            "- /screen [long|short|all] [min_vol_juta] — "
-            "screener Top Gainers/Losers (Vol 24j >= $5M) + momentum Engulfing/Marubozu 15m"
-        ),
-        (
-            "- /whale [SIMBOL|alamat|add|remove|list] — "
-            "pantau posisi perpetual whale (Hyperliquid) &amp; pelacak dompet on-chain / aliran CEX"
-        ),
-        "- /watchlist — tampilkan daftar pantau",
-        "- /watchlist add &lt;SIMBOL&gt; — tambah pair futures /USDT:USDT ke daftar pantau",
-        "- /watchlist remove &lt;SIMBOL&gt; — hapus dari daftar pantau",
-        "- /memory — periksa preferensi eksplisit dan pesan tersimpan (maksimal 20 pesan)",
-        "- /forget — hapus seluruh preferensi dan memori percakapan Anda",
-        "",
-        (
-            "Pertanyaan lanjutan berbahasa alami seperti "
-            '<i>"bandingkan momentumnya dengan ETH"</i> atau <i>"cek koin doge 15m"</i> '
-            "akan memicu analisis backend segar."
-        ),
+        "<b>crypto-chatbot v2.0 — Panduan Perintah</b>",
+        "- /setup &lt;SIMBOL&gt; [15m|1h|4h] — evaluasi setup deterministik (default 4h)",
+        "- /status — status engine, universe Gate USDT-M, freeze V3, dan alert run terakhir",
+        "- /track — ringkasan forward ledger &amp; status evaluasi forward",
+        "- /help — panduan perintah",
     ]
     return "\n".join(lines)
 

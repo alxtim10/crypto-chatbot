@@ -21,9 +21,6 @@ from crypto_chatbot.schemas.market import (
     UtcDatetime,
     validate_symbol_market_type,
 )
-from crypto_chatbot.schemas.news import FearGreedObservation, SentimentMetrics
-from crypto_chatbot.schemas.prediction_market import PredictionMarketSummary
-from crypto_chatbot.schemas.tradingview import TradingViewMetrics
 
 FACT_ID_PATTERN = r"^F[1-9][0-9]*$"
 
@@ -184,7 +181,6 @@ class TradeSetup(BaseModel):
     net_rr_tp1: FiniteFloat | None = None
     net_rr_tp2: FiniteFloat | None = None
     net_rr_tp3: FiniteFloat | None = None
-    net_rr_blend: FiniteFloat | None = None
     cost_rate_round_trip: FiniteFloat | None = Field(default=None, ge=0)
     min_sl_pct_implied: FiniteFloat | None = Field(default=None, ge=0)
     stop_loss_distance_pct: FiniteFloat | None = Field(default=None, ge=0)
@@ -483,11 +479,8 @@ class ModelPredictionSummary(BaseModel):
     non_guarantee_notice: str = Field(min_length=1)
 
 
-from crypto_chatbot.schemas.macro import MacroBenchmarkContext  # noqa: E402
-
-
 class AnalysisSnapshot(BaseModel):
-    """Complete deterministic snapshot passed to templates and Gemini (PROJECT_PLAN §5.8)."""
+    """Complete deterministic snapshot passed to templates and evaluation engines."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -506,16 +499,10 @@ class AnalysisSnapshot(BaseModel):
     derivatives: DerivativesMetrics | None = None
     smc: SmcSummary | None = None
     mtf_overview: tuple[TimeframeOverview, ...] = ()
-    tradingview: TradingViewMetrics | None = None
-    sentiment: SentimentMetrics | None = None
     trade_setup: TradeSetup | None = None
     order_flow: OrderFlowMetrics | None = None
     cross_venue_derivatives: CrossVenueDerivativesSummary | None = None
-    prediction_markets: PredictionMarketSummary | None = None
-    macro_context: MacroBenchmarkContext | None = None
     positioning: PositioningPanel | None = None
-    fear_greed: FearGreedObservation | None = None
-    sentiment_diagnostics: SentimentPanelDiagnostics | None = None
     ml_prediction: ModelPredictionSummary | None = None
     facts: tuple[Fact, ...] = ()
     regime: Regime | None = None
@@ -550,28 +537,6 @@ class AnalysisSnapshot(BaseModel):
             if event.confirmation_time > self.as_of:
                 raise ValueError("event confirmation_time cannot exceed snapshot as_of (lookahead)")
 
-        if self.tradingview is not None and self.tradingview.candle_close_time > self.as_of:
-            raise ValueError(
-                "tradingview candle_close_time cannot exceed snapshot as_of (lookahead)"
-            )
-
-        if (
-            self.sentiment is not None
-            and self.sentiment.latest_available_time is not None
-            and self.sentiment.latest_available_time > self.as_of
-        ):
-            raise ValueError(
-                "sentiment latest_available_time cannot exceed snapshot as_of (lookahead)"
-            )
-
-        if self.prediction_markets is not None:
-            for obs in self.prediction_markets.observations:
-                if obs.available_time > self.as_of:
-                    raise ValueError(
-                        "prediction_market observation available_time cannot exceed "
-                        "snapshot as_of (lookahead)"
-                    )
-
         if self.smc is not None:
             for ev in (self.smc.latest_structure_break, self.smc.latest_sweep):
                 if ev is not None and ev.confirmation_time > self.as_of:
@@ -589,22 +554,8 @@ class AnalysisSnapshot(BaseModel):
                         "smc zone confirmation_time cannot exceed snapshot as_of (lookahead)"
                     )
 
-        if self.macro_context is not None:
-            if self.macro_context.as_of > self.as_of:
-                raise ValueError("macro_context as_of cannot exceed snapshot as_of (lookahead)")
-            if self.macro_context.dxy is not None and self.macro_context.dxy.as_of > self.as_of:
-                raise ValueError("dxy as_of cannot exceed snapshot as_of (lookahead)")
-            if (
-                self.macro_context.btc_benchmark is not None
-                and self.macro_context.btc_benchmark.as_of > self.as_of
-            ):
-                raise ValueError("btc_benchmark as_of cannot exceed snapshot as_of (lookahead)")
-
         if self.positioning is not None and self.positioning.as_of > self.as_of:
             raise ValueError("positioning as_of cannot exceed snapshot as_of (lookahead)")
-
-        if self.fear_greed is not None and self.fear_greed.available_time > self.as_of:
-            raise ValueError("fear_greed available_time cannot exceed snapshot as_of (lookahead)")
 
         if self.quality_status in (QualityStatus.READY, QualityStatus.DEGRADED):
             if self.input_range is None:

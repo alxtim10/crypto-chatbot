@@ -54,7 +54,6 @@ from crypto_chatbot.schemas.ml import (
     FeatureRow,
     MlExperimentConfig,
 )
-from crypto_chatbot.schemas.news import SentimentObservation
 
 META_MODEL_VERSION = "meta-l2logreg-platt-v2.0.0"
 META_TARGET_NAME = "meta_setup_net_positive"
@@ -223,7 +222,6 @@ def build_meta_label_dataset(
     config: BacktestConfig | None = None,
     tau_r: float = 0.0,
     funding_by_symbol: Mapping[str, Sequence[tuple[datetime, float]]] | None = None,
-    sentiment_by_symbol: Mapping[str, Sequence[SentimentObservation]] | None = None,
 ) -> MetaLabelDataset:
     """Build pooled point-in-time meta-label events from the deterministic §7 backtest engine."""
     cfg = config or BacktestConfig(
@@ -247,7 +245,6 @@ def build_meta_label_dataset(
         if len(closed) <= cfg.warmup_bars + 2:
             continue
         sym_funding = funding_by_symbol.get(symbol) if funding_by_symbol else None
-        sym_sent = sentiment_by_symbol.get(symbol) if sentiment_by_symbol else None
         feat_cfg = MlExperimentConfig(
             canonical_symbol=symbol,
             timeframe=timeframe,
@@ -340,7 +337,6 @@ def build_meta_label_dataset(
                 base_row = extract_latest_production_features(
                     history,
                     config=feat_cfg,
-                    sentiment_observations=sym_sent,
                 )
             except ValueError:
                 idx = max(idx + cfg.step_bars, sim.exit_bar_idx + cfg.cooldown_bars)

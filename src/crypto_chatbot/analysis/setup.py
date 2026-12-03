@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 from crypto_chatbot.analysis.indicators import (
     MIN_HISTORY_EMA_20,
@@ -29,10 +28,8 @@ from crypto_chatbot.schemas.analysis import (
     TechnicalMetrics,
     TradeSetup,
 )
-from crypto_chatbot.schemas.macro import MacroBenchmarkContext, PositioningRegime
 from crypto_chatbot.schemas.market import MarketCandle, Timeframe
 from crypto_chatbot.schemas.ml import CostAssumptions
-from crypto_chatbot.schemas.news import SentimentLabel, SentimentMetrics
 from crypto_chatbot.storage.repositories import TradeSetupRecord
 
 SL_ATR_BUFFER = 0.5
@@ -430,7 +427,6 @@ def _collect_risk_notes(
     bias: SetupBias,
     smc: SmcSummary,
     derivatives: DerivativesMetrics | None,
-    sentiment: SentimentMetrics | None = None,
 ) -> list[str]:
     notes: list[str] = []
     if bias is SetupBias.LONG and smc.dealing_zone is DealingZone.PREMIUM:
@@ -465,17 +461,6 @@ def _collect_risk_notes(
                 notes.append(
                     "Order book 10 bps condong tebal di sisi bid (dukungan beli jangka pendek)."
                 )
-    if sentiment is not None and sentiment.article_count >= 1 and sentiment.mean_confidence >= 0.50:
-        if bias is SetupBias.LONG and sentiment.dominant_label is SentimentLabel.NEGATIVE:
-            notes.append(
-                "Sentimen berita 24h cenderung negatif (faktor pendukung non-probabilistik; "
-                "waspadai headline berlawanan)."
-            )
-        elif bias is SetupBias.SHORT and sentiment.dominant_label is SentimentLabel.POSITIVE:
-            notes.append(
-                "Sentimen berita 24h cenderung positif (faktor pendukung non-probabilistik; "
-                "waspadai headline berlawanan)."
-            )
     return notes
 
 
@@ -578,11 +563,7 @@ def _resolve_bias(
     elif swp is StructureEventType.LIQUIDITY_SWEEP_BEARISH:
         score -= 1
 
-    count_ema50_score = variant != "v4" or regime not in (
-        Regime.TRENDING_UP,
-        Regime.TRENDING_DOWN,
-    )
-    if metrics.ema_50 is not None and count_ema50_score:
+    if metrics.ema_50 is not None:
         if metrics.last_close > metrics.ema_50:
             score += 1
         elif metrics.last_close < metrics.ema_50:
@@ -744,7 +725,6 @@ def build_trade_setup(
     structure: StructureAnalysis,
     smc: SmcSummary,
     derivatives: DerivativesMetrics | None = None,
-    sentiment: SentimentMetrics | None = None,
     primary_timeframe: Timeframe = Timeframe.H4,
     ltf_candles: Sequence[MarketCandle] | None = None,
     micro_candles: Sequence[MarketCandle] | None = None,
@@ -752,11 +732,9 @@ def build_trade_setup(
     as_of: datetime | None = None,
     use_available_time: bool = False,
     cost_assumptions: CostAssumptions | None = None,
-    macro_context: MacroBenchmarkContext | None = None,
     require_ema200: bool = False,
     maintenance_margin_rate: float | None = None,
     venue_max_leverage: float | None = None,
-    setup_variant: Literal["v3", "v4"] | None = None,
 ) -> TradeSetup:
     """Compute 1 deterministic conditional trade setup (Entry, SL, TP1-3) or honest WAIT."""
     htf_sup, htf_res = _extract_sr_levels(structure, smc)
@@ -785,14 +763,12 @@ def build_trade_setup(
             ltf_resistance=ltf_res,
         )
 
-    resolved_variant = (setup_variant or os.getenv("SETUP_VARIANT") or "v3").strip().lower()
     bias, wait_reason = _resolve_bias(
         metrics=metrics,
         regime=regime,
         structure=structure,
         smc=smc,
         require_ema200=require_ema200,
-        variant=resolved_variant,
     )
     if bias is SetupBias.NEUTRAL or wait_reason is not None:
         return _wait_setup(
@@ -809,27 +785,7 @@ def build_trade_setup(
         bias=bias,
         smc=smc,
         derivatives=derivatives,
-        sentiment=sentiment,
     )
-    if macro_context is not None:
-        if macro_context.dxy is not None and macro_context.dxy.macro_impact == "headwind":
-            risk_notes.append(
-                "Makro Headwind: Indeks Dolar AS (DXY) menguat dengan korelasi negatif."
-            )
-        if (
-            macro_context.btc_benchmark is not None
-            and macro_context.btc_benchmark.leader_alignment == "divergent_warning"
-            and bias is SetupBias.LONG
-        ):
-            risk_notes.append(
-                "Konflik Leader: Setup LONG pada altcoin bertentangan dengan "
-                "tren bearish BTC benchmark."
-            )
-        if macro_context.positioning_regime == PositioningRegime.CROWDED_SQUEEZE_RISK:
-            risk_notes.append(
-                "Rezim Posisi: Risiko crowded squeeze terdeteksi pada pasar futures "
-                "(funding/posisi ekstrem)."
-            )
 
     # Filter 1: Overbought/Oversold Exhaustion at Dealing Range Extremes
     if (
@@ -1191,11 +1147,6 @@ def build_trade_setup(
         maintenance_margin_rate=maintenance_margin_rate,
         venue_max_leverage=venue_max_leverage,
     )
-    net_rr_blend = (
-        round(0.4 * net_rr_tp1 + 0.4 * net_rr_tp2 + 0.2 * net_rr_tp3, 4)
-        if net_rr_tp1 is not None and net_rr_tp2 is not None and net_rr_tp3 is not None
-        else None
-    )
 
     return TradeSetup(
         status=SetupStatus.READY,
@@ -1228,7 +1179,6 @@ def build_trade_setup(
         net_rr_tp1=net_rr_tp1,
         net_rr_tp2=net_rr_tp2,
         net_rr_tp3=net_rr_tp3,
-        net_rr_blend=net_rr_blend,
         cost_rate_round_trip=cost_rate,
         risk_notes=tuple(dict.fromkeys(risk_notes)),
     )

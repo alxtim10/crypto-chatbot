@@ -23,7 +23,6 @@ from crypto_chatbot.ml import (
     run_offline_experiment,
     split_dev_and_holdout,
 )
-from crypto_chatbot.news import build_sentiment_observations, deduplicate_articles
 from crypto_chatbot.schemas.analysis import Regime
 from crypto_chatbot.schemas.market import MarketCandle, MarketType, Timeframe
 from crypto_chatbot.schemas.ml import (
@@ -32,10 +31,8 @@ from crypto_chatbot.schemas.ml import (
     FeatureRow,
     MlExperimentConfig,
 )
-from crypto_chatbot.schemas.news import RawNewsItem
 
 CANDLE_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "parity_1000_candles.json"
-NEWS_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "news_sentiment_sample.json"
 ANCHOR_NOW = datetime(2026, 10, 14, 16, 0, 1, tzinfo=UTC)
 
 
@@ -73,15 +70,8 @@ def test_point_in_time_features_have_zero_future_candle_or_sentiment_leakage() -
     shocked = _synthetic_candles_with_future_shock()
     config = MlExperimentConfig(canonical_symbol="BTC/USDT", timeframe=Timeframe.H4)
 
-    news_raw = [
-        RawNewsItem.model_validate(item)
-        for item in json.loads(NEWS_FIXTURE.read_text(encoding="utf-8"))
-    ]
-    articles, _ = deduplicate_articles(news_raw)
-    obs = build_sentiment_observations(articles)
-
-    rows_base, _ = build_point_in_time_dataset(candles, config=config, sentiment_observations=obs)
-    rows_shock, _ = build_point_in_time_dataset(shocked, config=config, sentiment_observations=obs)
+    rows_base, _ = build_point_in_time_dataset(candles, config=config)
+    rows_shock, _ = build_point_in_time_dataset(shocked, config=config)
 
     cutoff_time = candles[-15].close_time
     early_base = [r for r in rows_base if r.prediction_time <= cutoff_time]
@@ -92,27 +82,6 @@ def test_point_in_time_features_have_zero_future_candle_or_sentiment_leakage() -
         assert r_b.available_time <= r_b.prediction_time
         assert r_b.prediction_time < r_b.label_end_time
         assert r_b.features == r_s.features
-
-    # Future sentiment injected after `cutoff_time` cannot leak into earlier feature rows.
-    future_item = RawNewsItem(
-        publisher="FutureWire",
-        url="https://future.example.com/btc-shock-2026",
-        title="Bitcoin catastrophic hack crash plunge fraud exploit",
-        summary="Extreme negative news only available after cutoff_time.",
-        published_time=cutoff_time + timedelta(hours=1),
-        first_seen_time=cutoff_time + timedelta(hours=1),
-        source_provider="fixture",
-    )
-    future_articles, _ = deduplicate_articles([future_item])
-    future_obs = (*obs, *build_sentiment_observations(future_articles))
-    rows_with_future, _ = build_point_in_time_dataset(
-        candles,
-        config=config,
-        sentiment_observations=future_obs,
-    )
-    early_future = [r for r in rows_with_future if r.prediction_time <= cutoff_time]
-    for r_b, r_f in zip(early_base, early_future, strict=True):
-        assert r_b.features["sentiment_net_score"] == r_f.features["sentiment_net_score"]
 
 
 def test_purged_walk_forward_enforces_no_overlap_and_training_only_scaling() -> None:
@@ -218,7 +187,6 @@ def test_experiment_reproducibility_costs_and_rejection_gate() -> None:
             for name in (
                 *FEATURE_FAMILIES[FeatureFamily.TECHNICAL],
                 *FEATURE_FAMILIES[FeatureFamily.STRUCTURE_PIVOT],
-                *FEATURE_FAMILIES[FeatureFamily.SENTIMENT],
             )
         }
         lbl = int(idx % 3 == 0)
@@ -257,7 +225,6 @@ def test_experiment_reproducibility_costs_and_rejection_gate() -> None:
             for name in (
                 *FEATURE_FAMILIES[FeatureFamily.TECHNICAL],
                 *FEATURE_FAMILIES[FeatureFamily.STRUCTURE_PIVOT],
-                *FEATURE_FAMILIES[FeatureFamily.SENTIMENT],
             )
         }
         feats["ret_1"] = sig_val + float(rng.normal(0.0, 0.1))

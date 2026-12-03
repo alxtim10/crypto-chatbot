@@ -32,20 +32,6 @@ from crypto_chatbot.schemas.market import (
     UtcDatetime,
 )
 from crypto_chatbot.schemas.ml import MlExperimentReport, ShadowPredictionRecord
-from crypto_chatbot.schemas.news import (
-    MIN_ENTITY_MATCH_CONFIDENCE,
-    FearGreedObservation,
-    NewsVoteSnapshot,
-    NormalizedNewsArticle,
-    SentimentLabel,
-    SentimentObservation,
-)
-from crypto_chatbot.schemas.tradingview import (
-    FORBIDDEN_SECRET_PAYLOAD_KEYS,
-    TradingViewEventType,
-    TradingViewPacket,
-)
-from crypto_chatbot.schemas.whale import NetworkType, WhaleWatchlistEntry
 from crypto_chatbot.storage.models import (
     AlertRow,
     AlertRunRow,
@@ -53,7 +39,6 @@ from crypto_chatbot.storage.models import (
     AnalysisSnapshotRow,
     ContractStatsRow,
     ConversationRow,
-    FearGreedRow,
     FundingRateRow,
     GateIngestLedgerRow,
     LiquidationEventRow,
@@ -62,18 +47,11 @@ from crypto_chatbot.storage.models import (
     MessageRow,
     MlExperimentRow,
     ModelPredictionRow,
-    NewsArticleRow,
-    NewsVoteSnapshotRow,
     OpenInterestRow,
     OrderBookSnapshotRow,
-    ScalpDecisionRow,
-    ScalpUniverseSnapshotRow,
-    SentimentObservationRow,
     TradeSetupRow,
-    TradingViewPacketRow,
     UserPreferenceRow,
     UserRow,
-    WhaleWatchlistRow,
 )
 
 
@@ -81,6 +59,19 @@ def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _symbol_lookup_keys(symbol: str) -> tuple[str, ...]:
+    cleaned = symbol.strip().upper()
+    if not cleaned:
+        return ()
+    keys: list[str] = [cleaned]
+    if "/" in cleaned:
+        base = cleaned.split("/", 1)[0]
+        for candidate in (f"{base}/USDT:USDT", f"{base}/USDT", base):
+            if candidate not in keys:
+                keys.append(candidate)
+    return tuple(keys)
 
 
 def _safe_rowcount(result: Any) -> int:
@@ -397,20 +388,6 @@ class GateIngestRepository(Protocol):
     ) -> None: ...
 
 
-class FearGreedRepository(Protocol):
-    """Repository protocol for daily Fear & Greed Index snapshots (S-02)."""
-
-    def save_observations(self, observations: Sequence[FearGreedObservation]) -> int: ...
-
-    def load_observations(
-        self,
-        *,
-        source: str = "alternative.me",
-        end_available_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[FearGreedObservation, ...]: ...
-
-
 class SetupLogRepository(Protocol):
     """Repository interface for persistent deterministic trade setups & outcome settlement."""
 
@@ -441,6 +418,14 @@ class SetupLogRepository(Protocol):
         outcome_status: str,
         settled_at: datetime | None,
         realized_r: float | None,
+    ) -> bool: ...
+
+    def record_user_action(
+        self,
+        snapshot_id: str,
+        *,
+        action: Literal["ambil", "pasang", "skip", "shadow", "shadow_expired"],
+        acted_at: datetime | None = None,
     ) -> bool: ...
 
 
@@ -1643,443 +1628,6 @@ class PostgresSetupLogRepository:
             return True
 
 
-class TradingViewRepository(Protocol):
-    """Repository interface for sanitized `ai-agent-lens/v1` TradingView webhook packets."""
-
-    def save_packet(self, packet: TradingViewPacket) -> bool: ...
-
-    def load_latest_packet(
-        self,
-        *,
-        venue: str,
-        canonical_symbol: str,
-        market_type: MarketType = MarketType.SPOT,
-        timeframe: Timeframe,
-        end_available_time: datetime | None = None,
-    ) -> TradingViewPacket | None: ...
-
-    def load_packets(
-        self,
-        *,
-        venue: str,
-        canonical_symbol: str,
-        market_type: MarketType | None = None,
-        timeframe: Timeframe | None = None,
-        end_available_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[TradingViewPacket, ...]: ...
-
-
-def _strip_forbidden_secrets(payload: Any) -> Any:
-    if isinstance(payload, dict):
-        return {
-            str(k): _strip_forbidden_secrets(v)
-            for k, v in payload.items()
-            if str(k).strip().lower() not in FORBIDDEN_SECRET_PAYLOAD_KEYS
-        }
-    if isinstance(payload, list):
-        return [_strip_forbidden_secrets(item) for item in payload]
-    return payload
-
-
-def _row_to_tv_packet(row: TradingViewPacketRow) -> TradingViewPacket:
-    return TradingViewPacket(
-        idempotency_key=row.idempotency_key,
-        schema_version="ai-agent-lens/v1",
-        attribution_commit=row.attribution_commit,
-        provider=row.provider,
-        venue=row.venue,
-        canonical_symbol=row.canonical_symbol,
-        provider_symbol=row.provider_symbol,
-        market_type=MarketType(row.market_type),
-        timeframe=Timeframe(row.timeframe),
-        event_type=TradingViewEventType(row.event_type),
-        candle_open_time=_to_utc(row.candle_open_time),
-        candle_close_time=_to_utc(row.candle_close_time),
-        received_time=_to_utc(row.received_time),
-        available_time=_to_utc(row.available_time),
-        open=row.open,
-        high=row.high,
-        low=row.low,
-        close=row.close,
-        volume=row.volume,
-        rule_score=row.rule_score,
-        rule_label=row.rule_label,
-        quality_flags=tuple(QualityFlag(flag) for flag in row.quality_flags),
-        sanitized_payload=_strip_forbidden_secrets(dict(row.sanitized_payload)),
-    )
-
-
-class PostgresTradingViewRepository:
-    """Synchronous PostgreSQL persistence and point-in-time queries for `tradingview_packets`."""
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def save_packet(self, packet: TradingViewPacket) -> bool:
-        clean_payload = _strip_forbidden_secrets(packet.sanitized_payload)
-        payload = {
-            "idempotency_key": packet.idempotency_key,
-            "schema_version": packet.schema_version,
-            "attribution_commit": packet.attribution_commit,
-            "provider": packet.provider,
-            "venue": packet.venue,
-            "canonical_symbol": packet.canonical_symbol,
-            "provider_symbol": packet.provider_symbol,
-            "market_type": packet.market_type.value,
-            "timeframe": packet.timeframe.value,
-            "event_type": packet.event_type.value,
-            "candle_open_time": packet.candle_open_time,
-            "candle_close_time": packet.candle_close_time,
-            "received_time": packet.received_time,
-            "available_time": packet.available_time,
-            "open": packet.open,
-            "high": packet.high,
-            "low": packet.low,
-            "close": packet.close,
-            "volume": packet.volume,
-            "rule_score": packet.rule_score,
-            "rule_label": packet.rule_label,
-            "is_probabilistic": False,
-            "quality_flags": [flag.value for flag in packet.quality_flags],
-            "sanitized_payload": clean_payload,
-        }
-        stmt = (
-            insert(TradingViewPacketRow)
-            .values(payload)
-            .on_conflict_do_nothing(constraint="uq_tradingview_packet_idempotency")
-            .returning(TradingViewPacketRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            return bool(session.scalars(stmt).all())
-
-    def load_latest_packet(
-        self,
-        *,
-        venue: str,
-        canonical_symbol: str,
-        market_type: MarketType = MarketType.SPOT,
-        timeframe: Timeframe,
-        end_available_time: datetime | None = None,
-    ) -> TradingViewPacket | None:
-        packets = self.load_packets(
-            venue=venue,
-            canonical_symbol=canonical_symbol,
-            market_type=market_type,
-            timeframe=timeframe,
-            end_available_time=end_available_time,
-            limit=1,
-        )
-        return packets[-1] if packets else None
-
-    def load_packets(
-        self,
-        *,
-        venue: str,
-        canonical_symbol: str,
-        market_type: MarketType | None = None,
-        timeframe: Timeframe | None = None,
-        end_available_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[TradingViewPacket, ...]:
-        stmt = select(TradingViewPacketRow).where(
-            TradingViewPacketRow.venue == venue,
-            TradingViewPacketRow.canonical_symbol == canonical_symbol,
-        )
-        if market_type is not None:
-            stmt = stmt.where(TradingViewPacketRow.market_type == market_type.value)
-        if timeframe is not None:
-            stmt = stmt.where(TradingViewPacketRow.timeframe == timeframe.value)
-        if end_available_time is not None:
-            stmt = stmt.where(TradingViewPacketRow.available_time <= _to_utc(end_available_time))
-        if limit is not None:
-            if limit < 1:
-                raise ValueError("limit must be >= 1")
-            stmt = stmt.order_by(TradingViewPacketRow.candle_close_time.desc()).limit(limit)
-        else:
-            stmt = stmt.order_by(TradingViewPacketRow.candle_close_time.asc())
-        with Session(self._engine) as session:
-            db_rows = list(session.scalars(stmt))
-        if limit is not None:
-            db_rows.reverse()
-        return tuple(_row_to_tv_packet(row) for row in db_rows)
-
-
-class NewsRepository(Protocol):
-    """Repository interface for canonical news articles and point-in-time sentiment."""
-
-    def save_articles(self, articles: Sequence[NormalizedNewsArticle]) -> int: ...
-
-    def save_observations(self, observations: Sequence[SentimentObservation]) -> int: ...
-
-    def load_observations(
-        self,
-        *,
-        canonical_symbol: str,
-        start_available_time: datetime | None = None,
-        end_available_time: datetime | None = None,
-        min_entity_confidence: float = MIN_ENTITY_MATCH_CONFIDENCE,
-        limit: int | None = None,
-    ) -> tuple[SentimentObservation, ...]: ...
-
-
-@runtime_checkable
-class NewsVoteSnapshotRepository(Protocol):
-    """Append-only persistence & causal queries for `news_vote_snapshots` (S-03)."""
-
-    def save_vote_snapshots(self, snapshots: Sequence[NewsVoteSnapshot]) -> int: ...
-
-    def load_vote_snapshots(
-        self,
-        *,
-        article_id: str,
-        end_snapshot_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[NewsVoteSnapshot, ...]: ...
-
-
-def _row_to_sentiment_observation(row: SentimentObservationRow) -> SentimentObservation:
-    return SentimentObservation(
-        observation_id=row.observation_id,
-        article_id=row.article_id,
-        canonical_url=row.canonical_url,
-        publisher=row.publisher,
-        title=row.title,
-        canonical_symbol=row.canonical_symbol,
-        base_asset=row.base_asset,
-        entity_confidence=row.entity_confidence,
-        sentiment_label=SentimentLabel(row.sentiment_label),
-        sentiment_score=row.sentiment_score,
-        sentiment_confidence=row.sentiment_confidence,
-        model_version=row.model_version,
-        is_probabilistic=False,
-        published_time=_to_utc(row.published_time),
-        available_time=_to_utc(row.available_time),
-    )
-
-
-def _symbol_lookup_keys(symbol: str) -> tuple[str, ...]:
-    """Return normalized canonical/spot/perp/venue symbol keys for cross-table lookups."""
-    raw = symbol.strip().upper()
-    if not raw:
-        return ()
-    if "/" in raw:
-        base = raw.split("/", 1)[0]
-    elif "_" in raw:
-        base = raw.split("_", 1)[0]
-    elif ":" in raw:
-        base = raw.split(":", 1)[0]
-    elif raw.endswith("USDT") and len(raw) > 4:
-        base = raw[:-4]
-    else:
-        base = raw
-    candidates = (
-        symbol.strip(),
-        raw,
-        f"{base}/USDT:USDT",
-        f"{base}/USDT",
-        f"{base}_USDT",
-        base,
-    )
-    return tuple(dict.fromkeys(c for c in candidates if c))
-
-
-class PostgresNewsRepository:
-    """Synchronous PostgreSQL persistence and causal reads for news & sentiment."""
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def save_articles(self, articles: Sequence[NormalizedNewsArticle]) -> int:
-        items = list(articles)
-        if not items:
-            return 0
-        payloads = [
-            {
-                "article_id": art.article_id,
-                "canonical_url": art.canonical_url,
-                "content_fingerprint": art.content_fingerprint,
-                "publisher": art.publisher,
-                "title": art.title,
-                "summary": art.summary,
-                "published_time": art.published_time,
-                "first_seen_time": art.first_seen_time,
-                "available_time": art.available_time,
-                "source_provider": art.source_provider,
-                "affected_entities": [e.model_dump(mode="json") for e in art.affected_entities],
-                "raw_payload": dict(art.raw_payload),
-            }
-            for art in items
-        ]
-        stmt = (
-            insert(NewsArticleRow)
-            .values(payloads)
-            .on_conflict_do_nothing()
-            .returning(NewsArticleRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            inserted_ids = session.scalars(stmt).all()
-            return len(inserted_ids)
-
-    def save_observations(self, observations: Sequence[SentimentObservation]) -> int:
-        items = list(observations)
-        if not items:
-            return 0
-        payloads = [
-            {
-                "observation_id": obs.observation_id,
-                "article_id": obs.article_id,
-                "canonical_url": obs.canonical_url,
-                "publisher": obs.publisher,
-                "title": obs.title,
-                "canonical_symbol": obs.canonical_symbol,
-                "base_asset": obs.base_asset,
-                "entity_confidence": obs.entity_confidence,
-                "sentiment_label": obs.sentiment_label.value,
-                "sentiment_score": obs.sentiment_score,
-                "sentiment_confidence": obs.sentiment_confidence,
-                "model_version": obs.model_version,
-                "is_probabilistic": False,
-                "published_time": _to_utc(obs.published_time),
-                "available_time": _to_utc(obs.available_time),
-                "scored_at": _to_utc(obs.scored_at) if obs.scored_at is not None else None,
-                "scorer_id": obs.scorer_id,
-                "scorer_version": obs.scorer_version,
-                "scorer_class": obs.scorer_class,
-                "is_backfilled": obs.is_backfilled,
-            }
-            for obs in items
-        ]
-        stmt = (
-            insert(SentimentObservationRow)
-            .values(payloads)
-            .on_conflict_do_nothing()
-            .returning(SentimentObservationRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            inserted_ids = session.scalars(stmt).all()
-            return len(inserted_ids)
-
-    def load_observations(
-        self,
-        *,
-        canonical_symbol: str,
-        start_available_time: datetime | None = None,
-        end_available_time: datetime | None = None,
-        min_entity_confidence: float = MIN_ENTITY_MATCH_CONFIDENCE,
-        limit: int | None = None,
-    ) -> tuple[SentimentObservation, ...]:
-        keys = _symbol_lookup_keys(canonical_symbol)
-        stmt = select(SentimentObservationRow).where(
-            SentimentObservationRow.canonical_symbol.in_(keys),
-            SentimentObservationRow.entity_confidence >= min_entity_confidence,
-        )
-        if start_available_time is not None:
-            stmt = stmt.where(
-                SentimentObservationRow.available_time >= _to_utc(start_available_time)
-            )
-        if end_available_time is not None:
-            stmt = stmt.where(SentimentObservationRow.available_time <= _to_utc(end_available_time))
-        if limit is not None:
-            if limit < 1:
-                raise ValueError("limit must be >= 1")
-            stmt = stmt.order_by(
-                SentimentObservationRow.available_time.desc(),
-                SentimentObservationRow.id.desc(),
-            ).limit(limit)
-        else:
-            stmt = stmt.order_by(
-                SentimentObservationRow.available_time.asc(),
-                SentimentObservationRow.id.asc(),
-            )
-        with Session(self._engine) as session:
-            db_rows = list(session.scalars(stmt))
-        if limit is not None:
-            db_rows.reverse()
-        return tuple(_row_to_sentiment_observation(row) for row in db_rows)
-
-    def save_vote_snapshots(self, snapshots: Sequence[NewsVoteSnapshot]) -> int:
-        items = list(snapshots)
-        if not items:
-            return 0
-        payloads = [
-            {
-                "snapshot_id": snap.snapshot_id,
-                "article_id": snap.article_id,
-                "source_provider": snap.source_provider,
-                "snapshot_time": _to_utc(snap.snapshot_time),
-                "positive_votes": snap.positive_votes,
-                "negative_votes": snap.negative_votes,
-                "important_votes": snap.important_votes,
-                "liked_votes": snap.liked_votes,
-                "disliked_votes": snap.disliked_votes,
-                "lol_votes": snap.lol_votes,
-                "toxic_votes": snap.toxic_votes,
-                "saved_votes": snap.saved_votes,
-                "comments_count": snap.comments_count,
-                "attribution_text": snap.attribution_text,
-                "raw_payload": dict(snap.raw_payload),
-            }
-            for snap in items
-        ]
-        stmt = (
-            insert(NewsVoteSnapshotRow)
-            .values(payloads)
-            .on_conflict_do_nothing()
-            .returning(NewsVoteSnapshotRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            inserted_ids = session.scalars(stmt).all()
-            return len(inserted_ids)
-
-    def load_vote_snapshots(
-        self,
-        *,
-        article_id: str,
-        end_snapshot_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[NewsVoteSnapshot, ...]:
-        stmt = select(NewsVoteSnapshotRow).where(NewsVoteSnapshotRow.article_id == article_id)
-        if end_snapshot_time is not None:
-            stmt = stmt.where(NewsVoteSnapshotRow.snapshot_time <= _to_utc(end_snapshot_time))
-        if limit is not None:
-            if limit < 1:
-                raise ValueError("limit must be >= 1")
-            stmt = stmt.order_by(
-                NewsVoteSnapshotRow.snapshot_time.desc(),
-                NewsVoteSnapshotRow.id.desc(),
-            ).limit(limit)
-        else:
-            stmt = stmt.order_by(
-                NewsVoteSnapshotRow.snapshot_time.asc(),
-                NewsVoteSnapshotRow.id.asc(),
-            )
-        with Session(self._engine) as session:
-            db_rows = list(session.scalars(stmt))
-        if limit is not None:
-            db_rows.reverse()
-        return tuple(
-            NewsVoteSnapshot(
-                snapshot_id=row.snapshot_id,
-                article_id=row.article_id,
-                source_provider=row.source_provider,
-                snapshot_time=_to_utc(row.snapshot_time),
-                positive_votes=row.positive_votes,
-                negative_votes=row.negative_votes,
-                important_votes=row.important_votes,
-                liked_votes=row.liked_votes,
-                disliked_votes=row.disliked_votes,
-                lol_votes=row.lol_votes,
-                toxic_votes=row.toxic_votes,
-                saved_votes=row.saved_votes,
-                comments_count=row.comments_count,
-                attribution_text=row.attribution_text,
-                raw_payload=dict(row.raw_payload),
-            )
-            for row in db_rows
-        )
-
-
 class MlExperimentRepository(Protocol):
     """Repository interface for persisted offline ML experiment reports."""
 
@@ -2340,96 +1888,6 @@ class PostgresModelPredictionRepository:
 _EMPTY_WHALE_SENTINEL = "__EMPTY_WATCHLIST__"
 
 
-class PostgresWhaleWatchlistRepository:
-    """Synchronous PostgreSQL persistence for user whale watchlists (`whale_watchlists`)."""
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def get_user_entries(self, user_id: int) -> tuple[WhaleWatchlistEntry, ...] | None:
-        """Return saved entries for user_id, or None if the user has never customized defaults."""
-        stmt = (
-            select(WhaleWatchlistRow)
-            .where(WhaleWatchlistRow.telegram_user_id == user_id)
-            .order_by(WhaleWatchlistRow.id.asc())
-        )
-        with Session(self._engine) as session:
-            rows = list(session.scalars(stmt))
-        if not rows:
-            return None
-        return tuple(
-            WhaleWatchlistEntry(
-                address=row.address,
-                network=NetworkType(row.network),
-                label=row.label,
-                added_at=_to_utc(row.added_at),
-            )
-            for row in rows
-            if row.active and row.address != _EMPTY_WHALE_SENTINEL
-        )
-
-    def replace_user_entries(
-        self,
-        user_id: int,
-        entries: Sequence[WhaleWatchlistEntry],
-    ) -> None:
-        """Persist the full ordered watchlist snapshot for user_id atomically."""
-        now = datetime.now(UTC)
-        with Session(self._engine) as session, session.begin():
-            PostgresUserMemoryRepository._ensure_user_in_session(session, user_id)
-            session.execute(
-                update(WhaleWatchlistRow)
-                .where(WhaleWatchlistRow.telegram_user_id == user_id)
-                .values(active=False)
-            )
-            if not entries:
-                existing_count = len(
-                    session.scalars(
-                        select(WhaleWatchlistRow.id).where(
-                            WhaleWatchlistRow.telegram_user_id == user_id
-                        )
-                    ).all()
-                )
-                if existing_count == 0:
-                    sentinel = (
-                        insert(WhaleWatchlistRow)
-                        .values(
-                            telegram_user_id=user_id,
-                            address=_EMPTY_WHALE_SENTINEL,
-                            network=NetworkType.EVM.value,
-                            label="",
-                            added_at=now,
-                            active=False,
-                        )
-                        .on_conflict_do_nothing(index_elements=["telegram_user_id", "address"])
-                    )
-                    session.execute(sentinel)
-                return
-
-            for entry in entries:
-                stmt = (
-                    insert(WhaleWatchlistRow)
-                    .values(
-                        telegram_user_id=user_id,
-                        address=entry.address,
-                        network=entry.network.value,
-                        label=entry.label,
-                        added_at=_to_utc(entry.added_at),
-                        active=True,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=["telegram_user_id", "address"],
-                        set_={
-                            "network": entry.network.value,
-                            "label": entry.label,
-                            "added_at": _to_utc(entry.added_at),
-                            "active": True,
-                        },
-                    )
-                )
-                session.execute(stmt)
-
-
 class PostgresContractStatsRepository:
     """Synchronous PostgreSQL append-only repository for Gate contract_stats snapshots."""
 
@@ -2648,80 +2106,6 @@ class PostgresGateIngestRepository:
         )
         with Session(self._engine) as session, session.begin():
             session.execute(stmt)
-
-
-class PostgresFearGreedRepository:
-    """Synchronous PostgreSQL repository for Alternative.me Fear & Greed observations."""
-
-    _INSERT_BATCH_SIZE = 500
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def save_observations(self, observations: Sequence[FearGreedObservation]) -> int:
-        if not observations:
-            return 0
-        rows = [
-            {
-                "source": obs.source,
-                "observed_time": _to_utc(obs.observed_time),
-                "received_time": _to_utc(obs.received_time),
-                "available_time": _to_utc(obs.available_time),
-                "value": obs.value,
-                "classification": obs.classification,
-                "normalized_score": obs.normalized_score,
-                "is_backfilled": obs.is_backfilled,
-                "raw_payload": obs.raw_payload,
-            }
-            for obs in observations
-        ]
-        inserted_total = 0
-        with Session(self._engine) as session, session.begin():
-            for idx in range(0, len(rows), self._INSERT_BATCH_SIZE):
-                chunk = rows[idx : idx + self._INSERT_BATCH_SIZE]
-                stmt = (
-                    insert(FearGreedRow)
-                    .values(chunk)
-                    .on_conflict_do_nothing(constraint="uq_fear_greed_source_time")
-                    .returning(FearGreedRow.id)
-                )
-                inserted_total += len(session.scalars(stmt).all())
-        return inserted_total
-
-    def load_observations(
-        self,
-        *,
-        source: str = "alternative.me",
-        end_available_time: datetime | None = None,
-        limit: int | None = None,
-    ) -> tuple[FearGreedObservation, ...]:
-        stmt = select(FearGreedRow).where(FearGreedRow.source == source)
-        if end_available_time is not None:
-            stmt = stmt.where(FearGreedRow.available_time <= _to_utc(end_available_time))
-        if limit is not None:
-            if limit < 1:
-                raise ValueError("limit must be >= 1")
-            stmt = stmt.order_by(FearGreedRow.observed_time.desc()).limit(limit)
-        else:
-            stmt = stmt.order_by(FearGreedRow.observed_time.asc())
-        with Session(self._engine) as session:
-            db_rows = list(session.scalars(stmt))
-        if limit is not None:
-            db_rows.reverse()
-        return tuple(
-            FearGreedObservation(
-                source=row.source,
-                observed_time=_to_utc(row.observed_time),
-                received_time=_to_utc(row.received_time),
-                available_time=_to_utc(row.available_time),
-                value=row.value,
-                classification=row.classification,
-                normalized_score=row.normalized_score,
-                is_backfilled=row.is_backfilled,
-                raw_payload=dict(row.raw_payload),
-            )
-            for row in db_rows
-        )
 
 
 def _row_to_alert_run(row: AlertRunRow) -> AlertRunRecord:
@@ -3127,169 +2511,3 @@ class PostgresAlertRepository:
         with Session(self._engine) as session:
             row = session.scalar(stmt)
         return _row_to_alert(row) if row is not None else None
-
-
-class ScalpDecisionRecord(BaseModel):
-    """Persisted point-in-time decision & feature snapshot (`scalp_decisions`, SC-07)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    decision_id: str
-    run_id: str
-    strategy: str = "scalp_v1"
-    venue: str
-    canonical_symbol: str
-    decision_time: UtcDatetime
-    mode: str
-    decision_status: Literal["READY", "WAIT", "NO_TRADE"]
-    direction: Literal["long", "short"] | None = None
-    reason_codes: tuple[str, ...] = ()
-    mode_inputs_json: dict[str, Any] = Field(default_factory=dict)
-    features_json: dict[str, Any] = Field(default_factory=dict)
-    cost_breakdown_json: dict[str, Any] | None = None
-    setup_json: dict[str, Any] | None = None
-    params_sha256: str | None = None
-    created_at: UtcDatetime
-
-
-class ScalpUniverseSnapshotRecord(BaseModel):
-    """Weekly point-in-time scalp universe eligibility snapshot (`scalp_universe_snapshots`)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    strategy: str = "scalp_v1"
-    snapshot_week_utc: str
-    venue: str
-    captured_at: UtcDatetime
-    eligible_symbols: tuple[str, ...] = ()
-    evaluations_json: tuple[dict[str, Any], ...] = ()
-    rules_json: dict[str, Any] = Field(default_factory=dict)
-
-
-class PostgresScalpDecisionRepository:
-    """PostgreSQL persistence for point-in-time `scalp_decisions` rows (SC-07)."""
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def save_decision(self, decision: ScalpDecisionRecord) -> bool:
-        stmt = (
-            insert(ScalpDecisionRow)
-            .values(
-                decision_id=decision.decision_id,
-                run_id=decision.run_id,
-                strategy=decision.strategy,
-                venue=decision.venue,
-                canonical_symbol=decision.canonical_symbol,
-                decision_time=_to_utc(decision.decision_time),
-                mode=decision.mode,
-                decision_status=decision.decision_status,
-                direction=decision.direction,
-                reason_codes=list(decision.reason_codes),
-                mode_inputs_json=dict(decision.mode_inputs_json),
-                features_json=dict(decision.features_json),
-                cost_breakdown_json=(
-                    dict(decision.cost_breakdown_json)
-                    if decision.cost_breakdown_json is not None
-                    else None
-                ),
-                setup_json=(dict(decision.setup_json) if decision.setup_json is not None else None),
-                params_sha256=decision.params_sha256,
-                created_at=_to_utc(decision.created_at),
-            )
-            .on_conflict_do_nothing(constraint="uq_scalp_decisions_decision_id")
-            .returning(ScalpDecisionRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            return bool(session.scalars(stmt).all())
-
-    def list_decisions(
-        self,
-        *,
-        strategy: str = "scalp_v1",
-        since: datetime | None = None,
-        canonical_symbol: str | None = None,
-        limit: int = 500,
-    ) -> tuple[ScalpDecisionRecord, ...]:
-        stmt = select(ScalpDecisionRow).where(ScalpDecisionRow.strategy == strategy)
-        if since is not None:
-            stmt = stmt.where(ScalpDecisionRow.decision_time >= _to_utc(since))
-        if canonical_symbol is not None:
-            stmt = stmt.where(ScalpDecisionRow.canonical_symbol == canonical_symbol)
-        stmt = stmt.order_by(
-            ScalpDecisionRow.decision_time.desc(), ScalpDecisionRow.id.desc()
-        ).limit(max(1, limit))
-        with Session(self._engine) as session:
-            rows = list(session.scalars(stmt))
-        return tuple(
-            ScalpDecisionRecord(
-                decision_id=r.decision_id,
-                run_id=r.run_id,
-                strategy=r.strategy,
-                venue=r.venue,
-                canonical_symbol=r.canonical_symbol,
-                decision_time=_to_utc(r.decision_time),
-                mode=r.mode,
-                decision_status=r.decision_status,  # type: ignore[arg-type]
-                direction=r.direction,  # type: ignore[arg-type]
-                reason_codes=tuple(r.reason_codes or ()),
-                mode_inputs_json=dict(r.mode_inputs_json or {}),
-                features_json=dict(r.features_json or {}),
-                cost_breakdown_json=(
-                    dict(r.cost_breakdown_json) if r.cost_breakdown_json is not None else None
-                ),
-                setup_json=dict(r.setup_json) if r.setup_json is not None else None,
-                params_sha256=r.params_sha256,
-                created_at=_to_utc(r.created_at),
-            )
-            for r in rows
-        )
-
-
-class PostgresScalpUniverseRepository:
-    """PostgreSQL persistence for weekly PIT `scalp_universe_snapshots` (SC-03)."""
-
-    def __init__(self, engine: Engine) -> None:
-        self._engine = engine
-
-    def save_snapshot(self, snap: ScalpUniverseSnapshotRecord) -> bool:
-        stmt = (
-            insert(ScalpUniverseSnapshotRow)
-            .values(
-                strategy=snap.strategy,
-                snapshot_week_utc=snap.snapshot_week_utc,
-                venue=snap.venue,
-                captured_at=_to_utc(snap.captured_at),
-                eligible_symbols=list(snap.eligible_symbols),
-                evaluations_json=[dict(e) for e in snap.evaluations_json],
-                rules_json=dict(snap.rules_json),
-            )
-            .on_conflict_do_nothing(constraint="uq_scalp_universe_snapshot_week")
-            .returning(ScalpUniverseSnapshotRow.id)
-        )
-        with Session(self._engine) as session, session.begin():
-            return bool(session.scalars(stmt).all())
-
-    def get_latest_snapshot(
-        self, *, strategy: str = "scalp_v1", venue: str | None = None
-    ) -> ScalpUniverseSnapshotRecord | None:
-        stmt = select(ScalpUniverseSnapshotRow).where(ScalpUniverseSnapshotRow.strategy == strategy)
-        if venue is not None:
-            stmt = stmt.where(ScalpUniverseSnapshotRow.venue == venue)
-        stmt = stmt.order_by(
-            ScalpUniverseSnapshotRow.captured_at.desc(),
-            ScalpUniverseSnapshotRow.id.desc(),
-        ).limit(1)
-        with Session(self._engine) as session:
-            row = session.scalar(stmt)
-        if row is None:
-            return None
-        return ScalpUniverseSnapshotRecord(
-            strategy=row.strategy,
-            snapshot_week_utc=row.snapshot_week_utc,
-            venue=row.venue,
-            captured_at=_to_utc(row.captured_at),
-            eligible_symbols=tuple(row.eligible_symbols or ()),
-            evaluations_json=tuple(dict(e) for e in (row.evaluations_json or ())),
-            rules_json=dict(row.rules_json or {}),
-        )

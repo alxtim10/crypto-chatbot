@@ -442,12 +442,12 @@ def test_t15_weighted_mean_loss_duplication_invariance_and_grid_selection() -> N
 
 
 def test_t16_feature_v12_no_constant_fallbacks_and_family_auto_exclusion() -> None:
-    assert FEATURE_VERSION == "ml-feat-v1.2.0"
+    assert FEATURE_VERSION == "ml-feat-v1.3.0"
     assert "cvd_ratio_20" in FEATURE_FAMILIES[FeatureFamily.ORDERFLOW]
     assert "cvd_z_100" in FEATURE_FAMILIES[FeatureFamily.ORDERFLOW]
     assert "cvd_zscore_20" not in FEATURE_FAMILIES[FeatureFamily.ORDERFLOW]
     assert "rvol_missing" in ALL_FEATURE_NAMES
-    assert "sentiment_missing" in ALL_FEATURE_NAMES
+    assert "sentiment_missing" not in ALL_FEATURE_NAMES
     assert "orderflow_missing" in FEATURE_FAMILIES[FeatureFamily.ORDERFLOW]
 
     src_text = (
@@ -480,8 +480,6 @@ def test_t16_feature_v12_no_constant_fallbacks_and_family_auto_exclusion() -> No
     assert sample["orderflow_missing"] == 1.0
     assert sample["cvd_ratio_20"] is None
     assert sample["cvd_z_100"] is None
-    assert sample["sentiment_missing"] == 1.0
-    assert sample["sentiment_net_score"] is None
 
     selected, excluded = select_available_feature_families(
         rows,
@@ -489,13 +487,10 @@ def test_t16_feature_v12_no_constant_fallbacks_and_family_auto_exclusion() -> No
             FeatureFamily.TECHNICAL,
             FeatureFamily.STRUCTURE_PIVOT,
             FeatureFamily.ORDERFLOW,
-            FeatureFamily.SENTIMENT,
         ),
     )
     assert FeatureFamily.ORDERFLOW in excluded
-    assert FeatureFamily.SENTIMENT in excluded
     assert "cvd_ratio_20" not in selected
-    assert "sentiment_net_score" not in selected
 
 
 # ---------------------------------------------------------------------------

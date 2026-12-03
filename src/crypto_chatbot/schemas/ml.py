@@ -16,7 +16,7 @@ from crypto_chatbot.schemas.analysis import (
 )
 from crypto_chatbot.schemas.market import FiniteFloat, QualityStatus, Timeframe, UtcDatetime
 
-FEATURE_VERSION = "ml-feat-v1.2.0"
+FEATURE_VERSION = "ml-feat-v1.3.0"
 MODEL_VERSION = "l2-logreg-platt-v1.0.1"
 DEFAULT_TARGET_NAME = "next_24h_return_exceeds_cost"
 
@@ -24,7 +24,6 @@ DEFAULT_TARGET_NAME = "next_24h_return_exceeds_cost"
 class FeatureFamily(StrEnum):
     TECHNICAL = "technical"
     STRUCTURE_PIVOT = "structure_pivot"
-    SENTIMENT = "sentiment"
     ORDERFLOW = "orderflow"
 
 

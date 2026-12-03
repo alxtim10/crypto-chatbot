@@ -17,7 +17,6 @@ from pydantic import (
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from crypto_chatbot.schemas.ml import MlInferenceMode
-from crypto_chatbot.schemas.tradingview import TRADINGVIEW_PUBLISHED_WEBHOOK_IPS
 
 
 class ConfigError(Exception):
@@ -33,24 +32,11 @@ class Settings(BaseSettings):
     )
 
     telegram_bot_token: SecretStr
-    gemini_api_key: SecretStr
-    gemini_model: str = Field(min_length=1)
-    gemini_timeout_seconds: float = Field(default=15.0, gt=0)
-    gemini_max_output_tokens: int = Field(default=1024, ge=64, le=4096)
-    gemini_user_daily_cap: int = Field(default=30, ge=1)
-    gemini_global_daily_cap: int = Field(default=200, ge=1)
     database_url: SecretStr
 
     allowed_telegram_user_ids: Annotated[tuple[int, ...], NoDecode] = Field(
         default=(),
         validate_default=True,
-    )
-    rate_limit_per_minute: int = Field(default=10, ge=1)
-
-    tradingview_webhook_secret: SecretStr | None = None
-    tradingview_webhook_port: int = Field(default=443, ge=1, le=65535)
-    tradingview_allowed_ips: Annotated[tuple[str, ...], NoDecode] = (
-        TRADINGVIEW_PUBLISHED_WEBHOOK_IPS
     )
     ml_inference_mode: MlInferenceMode = MlInferenceMode.OFF
     futures_exchange: str = Field(default="gate")
@@ -76,14 +62,12 @@ class Settings(BaseSettings):
         validate_default=True,
     )
     gate_ws_timeframes: Annotated[tuple[str, ...], NoDecode] = Field(
-        default=("1m", "5m", "15m", "1h"),
+        default=("1m", "5m", "15m", "1h", "4h"),
         validate_default=True,
     )
     alert_chat_id: int | None = Field(default=None)
     screener_config_path: str = Field(default="config/screener.yaml")
     universe_path: str = Field(default="config/universe.txt")
-    scalp_equity_usd: float | None = Field(default=None, gt=0.0)
-    scalp_risk_per_trade_pct: float | None = Field(default=None, gt=0.0, le=5.0)
 
     @field_validator("futures_exchange", mode="before")
     @classmethod
@@ -135,7 +119,7 @@ class Settings(BaseSettings):
 
     @property
     def futures_exchange_chain(self) -> tuple[str, ...]:
-        """Ordered, deduplicated exchange chain honoring D-01 defaults and legacy flags."""
+        """Ordered, deduplicated exchange chain honoring Gate USDT-M v2.0 defaults."""
         if (
             "futures_exchange" in self.model_fields_set
             or "futures_exchange_fallbacks" in self.model_fields_set
@@ -180,9 +164,9 @@ class Settings(BaseSettings):
     @field_validator("gate_ws_timeframes", mode="before")
     @classmethod
     def _validate_gate_ws_timeframes(cls, value: object) -> tuple[str, ...]:
-        allowed = {"1m", "5m", "15m", "1h", "4h", "1d"}
+        allowed = {"1m", "5m", "15m", "1h", "4h"}
         if value is None:
-            return ("1m", "5m", "15m", "1h")
+            return ("1m", "5m", "15m", "1h", "4h")
         if isinstance(value, str):
             raw = [p.strip().lower() for p in value.split(",") if p.strip()]
         elif isinstance(value, (tuple, list)):
@@ -192,24 +176,9 @@ class Settings(BaseSettings):
         for tf in raw:
             if tf not in allowed:
                 raise ValueError(f"unsupported WS timeframe '{tf}'")
-        return tuple(dict.fromkeys(raw)) or ("1m", "5m", "15m", "1h")
+        return tuple(dict.fromkeys(raw)) or ("1m", "5m", "15m", "1h", "4h")
 
-    @field_validator("tradingview_webhook_secret", mode="before")
-    @classmethod
-    def _blank_optional_secret_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
-
-    @field_validator("tradingview_allowed_ips", mode="before")
-    @classmethod
-    def _parse_allowed_ips(cls, value: object) -> object:
-        if isinstance(value, str):
-            parts = tuple(part.strip() for part in value.split(",") if part.strip())
-            return parts or TRADINGVIEW_PUBLISHED_WEBHOOK_IPS
-        return value
-
-    @field_validator("telegram_bot_token", "gemini_api_key")
+    @field_validator("telegram_bot_token")
     @classmethod
     def _secret_not_blank(cls, value: SecretStr) -> SecretStr:
         if not value.get_secret_value().strip():
@@ -245,14 +214,10 @@ class Settings(BaseSettings):
 
 def collect_secret_values(settings: Settings) -> tuple[str, ...]:
     """Return all configured secret values for log redaction filters."""
-    secrets = [
+    return (
         settings.telegram_bot_token.get_secret_value(),
-        settings.gemini_api_key.get_secret_value(),
         settings.database_url.get_secret_value(),
-    ]
-    if settings.tradingview_webhook_secret is not None:
-        secrets.append(settings.tradingview_webhook_secret.get_secret_value())
-    return tuple(secrets)
+    )
 
 
 def load_settings(env_file: Path | None = Path(".env")) -> Settings:

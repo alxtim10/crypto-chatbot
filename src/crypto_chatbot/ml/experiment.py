@@ -16,7 +16,6 @@ from crypto_chatbot.ml.evaluation import (
     decide_promotion,
 )
 from crypto_chatbot.ml.features import (
-    ALL_FEATURE_NAMES,
     FEATURE_FAMILIES,
     build_point_in_time_dataset,
     select_available_feature_families,
@@ -39,7 +38,6 @@ from crypto_chatbot.schemas.ml import (
     MlExperimentReport,
     MlModelArtifact,
 )
-from crypto_chatbot.schemas.news import SentimentObservation
 
 
 def _extract_matrix(
@@ -166,7 +164,7 @@ def _resolve_active_ml_features(
         FeatureFamily.ORDERFLOW,
     ]
     if has_sentiment:
-        candidates.append(FeatureFamily.SENTIMENT)
+        del has_sentiment
     selected, excluded = select_available_feature_families(dev_rows, candidates)
     has_orderflow = FeatureFamily.ORDERFLOW not in excluded
     return selected, has_orderflow
@@ -201,17 +199,7 @@ def _run_ablations(
                 ),
             )
         )
-    if has_sentiment:
-        sentiment_combo = (
-            ALL_FEATURE_NAMES
-            if has_orderflow
-            else (
-                *FEATURE_FAMILIES[FeatureFamily.TECHNICAL],
-                *FEATURE_FAMILIES[FeatureFamily.STRUCTURE_PIVOT],
-                *FEATURE_FAMILIES[FeatureFamily.SENTIMENT],
-            )
-        )
-        ablation_specs.append(("all_families", sentiment_combo))
+    del has_sentiment
 
     results: list[AblationResult] = []
     for name, feat_names in ablation_specs:
@@ -347,7 +335,6 @@ def run_offline_experiment(
     candles: Sequence[MarketCandle],
     *,
     config: MlExperimentConfig,
-    sentiment_observations: Sequence[SentimentObservation] | None = None,
     use_available_time: bool = False,
     created_at: datetime | None = None,
 ) -> MlExperimentReport:
@@ -355,17 +342,13 @@ def run_offline_experiment(
     rows, dataset_sha256 = build_point_in_time_dataset(
         candles,
         config=config,
-        sentiment_observations=sentiment_observations,
         use_available_time=use_available_time,
-    )
-    has_sentiment = bool(sentiment_observations) and any(
-        r.features.get("sentiment_missing") == 0.0 for r in rows
     )
     return evaluate_feature_rows_experiment(
         rows,
         dataset_sha256=dataset_sha256,
         config=config,
-        has_sentiment=has_sentiment,
+        has_sentiment=False,
         created_at=created_at,
     )
 
@@ -374,7 +357,6 @@ def build_model_artifact(
     candles: Sequence[MarketCandle],
     *,
     config: MlExperimentConfig,
-    sentiment_observations: Sequence[SentimentObservation] | None = None,
     use_available_time: bool = False,
     created_at: datetime | None = None,
 ) -> tuple[MlModelArtifact, MlExperimentReport]:
@@ -382,17 +364,13 @@ def build_model_artifact(
     rows, dataset_sha256 = build_point_in_time_dataset(
         candles,
         config=config,
-        sentiment_observations=sentiment_observations,
         use_available_time=use_available_time,
-    )
-    has_sentiment = bool(sentiment_observations) and any(
-        r.features.get("sentiment_missing") == 0.0 for r in rows
     )
     report = evaluate_feature_rows_experiment(
         rows,
         dataset_sha256=dataset_sha256,
         config=config,
-        has_sentiment=has_sentiment,
+        has_sentiment=False,
         created_at=created_at,
     )
     dev_rows, _ = split_dev_and_holdout(
@@ -402,7 +380,7 @@ def build_model_artifact(
     )
     active_features, _ = _resolve_active_ml_features(
         dev_rows,
-        has_sentiment=has_sentiment,
+        has_sentiment=False,
     )
     x_dev, y_dev, _ = _extract_matrix(dev_rows, active_features)
     final_pipeline = CalibratedLogisticPipeline(

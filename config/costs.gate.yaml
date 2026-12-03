@@ -1,0 +1,12 @@
+# Gate USDT-M Perpetual Futures cost model & cost gate (v2.0)
+venue: gate_futures_usdt
+fee:
+  maker: 0.0002   # VIP 0
+  taker: 0.0005   # VIP 0
+slippage:
+  taker_bps_default: 3          # used until recorded orderbook depth >= 90 days
+  model: book_depth             # active after >= 90 days of orderbook recording
+maker_fill_rule: trade_through_1_tick
+funding: signed_historical      # fallback FUNDING_ASSUMED
+cost_multipliers: [1.0, 1.25, 1.5, 2.0]
+max_exec_cost_r: 0.15

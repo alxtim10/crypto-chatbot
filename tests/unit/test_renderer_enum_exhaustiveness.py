@@ -1,20 +1,12 @@
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
-from crypto_chatbot.analysis import momentum_screener as screener_mod
 from crypto_chatbot.analysis.factors import DEALING_ZONE_FACTOR_DESCRIPTIONS, build_factors
-from crypto_chatbot.analysis.momentum_screener import (
-    MOMENTUM_PATTERN_LABELS,
-    MomentumPattern,
-    render_momentum_screener_report,
-    screen_momentum_movers,
-)
 from crypto_chatbot.analysis.scanner import (
     render_market_scan_report,
     scan_market_setups,
@@ -25,7 +17,6 @@ from crypto_chatbot.bot.templates import (
     DEALING_ZONE_LABELS,
     MTF_LABELS,
     REGIME_LABELS,
-    SENTIMENT_LABELS,
     SETUP_BIAS_LABELS,
     SETUP_STATUS_LABELS,
     STRUCTURE_LABELS,
@@ -33,8 +24,6 @@ from crypto_chatbot.bot.templates import (
     render_compact_snapshot,
     render_deterministic_snapshot,
 )
-from crypto_chatbot.llm.prompts import build_narration_user_payload
-from crypto_chatbot.market_data.base import FuturesTickerBatch, FuturesTickerSnapshot, OhlcvBatch
 from crypto_chatbot.schemas.analysis import (
     AnalysisSnapshot,
     DealingZone,
@@ -56,13 +45,10 @@ from crypto_chatbot.schemas.market import (
     PRIMARY_TIMEFRAMES,
     TRADING_STYLE_LABELS,
     TRADING_STYLE_SHORT_LABELS,
-    MarketCandle,
     MarketType,
-    ProviderMetadata,
     QualityStatus,
     Timeframe,
 )
-from crypto_chatbot.schemas.news import SentimentLabel
 
 NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
 SHA = "c" * 64
@@ -81,10 +67,8 @@ def test_all_renderer_label_dicts_cover_every_enum_member() -> None:
             DealingZone,
             DEALING_ZONE_FACTOR_DESCRIPTIONS,
         ),
-        ("SENTIMENT_LABELS", SentimentLabel, SENTIMENT_LABELS),
         ("SETUP_STATUS_LABELS", SetupStatus, SETUP_STATUS_LABELS),
         ("SETUP_BIAS_LABELS", SetupBias, SETUP_BIAS_LABELS),
-        ("MOMENTUM_PATTERN_LABELS", MomentumPattern, MOMENTUM_PATTERN_LABELS),
     )
     for dict_name, enum_cls, mapping in enum_mappings:
         missing = [member for member in enum_cls if member not in mapping]
@@ -275,14 +259,6 @@ def test_below_range_and_above_range_render_across_all_paths(
     assert f"- Posisi Dealing Range: {expected_label}" in det
     assert expected_factor_fragment in det
 
-    prompt = build_narration_user_payload(snap)
-    payload_str = prompt.split("Validated AnalysisSnapshot facts (source of truth):\n", 1)[1].split(
-        "\n\n", 1
-    )[0]
-    payload = json.loads(payload_str)
-    assert payload["smc_provenance"]["dealing_zone"] == zone.value
-    assert payload["smc_provenance"]["dealing_zone_label"] == expected_label
-
 
 @pytest.mark.asyncio
 async def test_scanner_and_screener_isolate_per_symbol_errors_and_report_summary() -> None:
@@ -303,88 +279,3 @@ async def test_scanner_and_screener_isolate_per_symbol_errors_and_report_summary
     scan_txt = render_market_scan_report(scan_rep, html_mode=False)
     assert "Dealing Range: Below Range" in scan_txt
     assert "Gagal/ERROR (1): ETH/USDT:USDT [ERROR: simulated corrupt symbol failure]" in scan_txt
-
-    # Screener: verify mid-evaluation exception in evaluate_15m_momentum_setup does not crash run!
-    tickers = FuturesTickerBatch(
-        venue="gate",
-        received_time=NOW,
-        tickers=(
-            FuturesTickerSnapshot(
-                canonical_symbol="BTC/USDT:USDT",
-                provider_symbol="GATE:BTCUSDT.P",
-                venue="gate",
-                last_price=90_000.0,
-                change_24h_pct=6.5,
-                quote_volume_24h_usd=50_000_000.0,
-                observed_time=NOW,
-            ),
-            FuturesTickerSnapshot(
-                canonical_symbol="BAD/USDT:USDT",
-                provider_symbol="GATE:BADUSDT.P",
-                venue="gate",
-                last_price=10.0,
-                change_24h_pct=8.0,
-                quote_volume_24h_usd=20_000_000.0,
-                observed_time=NOW,
-            ),
-        ),
-    )
-
-    sample_bars = tuple(
-        MarketCandle(
-            provider="gate_rest",
-            venue="gate",
-            canonical_symbol="BTC/USDT:USDT",
-            provider_symbol="GATE:BTCUSDT.P",
-            market_type=MarketType.PERPETUAL,
-            timeframe=Timeframe.M15,
-            open_time=NOW - timedelta(minutes=15 * (25 - i)),
-            close_time=NOW - timedelta(minutes=15 * (24 - i)),
-            received_time=NOW,
-            available_time=NOW - timedelta(minutes=15 * (24 - i)),
-            open=90_000.0,
-            high=90_100.0,
-            low=89_900.0,
-            close=90_050.0,
-            base_volume=10.0,
-            base_unit="BTC",
-            quote_currency="USDT",
-            is_closed=True,
-        )
-        for i in range(25)
-    )
-
-    class _ScrSvc:
-        async def get_futures_tickers(self) -> FuturesTickerBatch:
-            return tickers
-
-        async def get_closed_ohlcv(
-            self, symbol: str, timeframe: Timeframe, limit: int = 200
-        ) -> OhlcvBatch:
-            del timeframe, limit
-            if symbol == "BAD/USDT:USDT":
-                raise RuntimeError("corrupt candle stream")
-            return OhlcvBatch(
-                metadata=ProviderMetadata(
-                    provider="gate_rest",
-                    venue="gate",
-                    market_type=MarketType.PERPETUAL,
-                    base_unit="BTC",
-                    quote_currency="USDT",
-                ),
-                canonical_symbol=symbol,
-                provider_symbol="GATE:BTCUSDT.P",
-                timeframe=Timeframe.M15,
-                received_time=NOW,
-                candles=sample_bars,
-            )
-
-    scr_rep = await screen_momentum_movers(_ScrSvc())  # type: ignore[arg-type]
-    assert scr_rep.failed_symbols == ("BAD/USDT:USDT",)
-    assert "ERROR" in scr_rep.symbol_errors["BAD/USDT:USDT"]
-    assert len(scr_rep.watching_items) == 1
-    assert scr_rep.watching_items[0].symbol == "BTC/USDT:USDT"
-    scr_txt = render_momentum_screener_report(scr_rep, html_mode=False)
-    assert "Gagal/ERROR: 1" in scr_txt
-    assert "BAD/USDT:USDT [ERROR: corrupt candle stream]" in scr_txt
-    assert screener_mod.SCREENER_DISCLAIMER in scr_txt

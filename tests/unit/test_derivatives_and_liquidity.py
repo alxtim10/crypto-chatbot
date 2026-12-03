@@ -10,8 +10,6 @@ from pydantic import ValidationError
 
 from crypto_chatbot.analysis.service import build_analysis_snapshot
 from crypto_chatbot.bot.templates import format_fact_value, render_deterministic_snapshot
-from crypto_chatbot.llm.guard import validate_narration
-from crypto_chatbot.llm.prompts import build_narration_user_payload
 from crypto_chatbot.market_data.derivatives_quality import (
     check_cross_source_price,
     compare_funding_rates,
@@ -39,7 +37,6 @@ from crypto_chatbot.schemas.derivatives import (
     OrderBookDiff,
     ReferencePrice,
 )
-from crypto_chatbot.schemas.llm import LlmAnalysisNarration
 from crypto_chatbot.schemas.market import MarketType, QualityFlag, QualityStatus, Timeframe
 
 FIXTURE_1000 = Path(__file__).resolve().parents[1] / "fixtures" / "parity_1000_candles.json"
@@ -558,29 +555,3 @@ def test_liquidation_events_normalization_and_spot_isolation_and_guard() -> None
     assert format_fact_value(f_spread).endswith(" bps")
 
     # LLM guard allows configured 8h / 10 bps / 50 bps and BTC/USDT:USDT ONLY on derivatives snap
-    narration = LlmAnalysisNarration(
-        summary=(
-            f"Funding rate 8h untuk BTC/USDT:USDT berada di {{{f_funding.fact_id}}} "
-            f"dengan spread order book 10 bps / 50 bps pada {{{f_spread.fact_id}}}."
-        ),
-        supporting_factors=("Harga spot BTC/USDT tetap dalam batas referensi.",),
-        contradicting_factors=(),
-        bullish_scenario="Likuiditas 10 bps tetap terpantau pada satu venue Binance.",
-        bearish_scenario="Kondisi masih tidak pasti.",
-        limitations=("Data derivatif hanya berasal dari satu venue (Binance).",),
-        fact_ids=(f_funding.fact_id, f_spread.fact_id),
-    )
-    assert validate_narration(narration, snap).is_valid is True
-
-    # Unconfigured bps token (15 bps) and wrong pair (ETH/USDT) still rejected
-    bad_narration = narration.model_copy(
-        update={"summary": f"Spread pada band 15 bps untuk ETH/USDT di {{{f_spread.fact_id}}}."}
-    )
-    bad_res = validate_narration(bad_narration, snap)
-    assert bad_res.is_valid is False
-    assert "raw_digit_detected" in bad_res.reasons
-    assert "unsupported_symbol_mentioned" in bad_res.reasons
-
-    payload = build_narration_user_payload(snap)
-    assert "derivatives_provenance" in payload
-    assert "BTC/USDT:USDT" in payload

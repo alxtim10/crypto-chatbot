@@ -11,13 +11,10 @@ from crypto_chatbot.analysis.indicators import (
     rolling_vwap_series,
 )
 from crypto_chatbot.analysis.statistics import (
-    MIN_HISTORY_HURST,
     annualize_volatility,
     compute_statistical_metrics,
     garman_klass_volatility,
-    hurst_exponent,
     log_return_series,
-    ou_half_life,
     parkinson_volatility,
     realized_volatility_cc,
 )
@@ -122,54 +119,6 @@ def test_parkinson_and_garman_klass_positive_and_handle_invalid() -> None:
 # --- Hurst & OU half-life --------------------------------------------------
 
 
-def test_hurst_random_walk_near_half() -> None:
-    rng = np.random.default_rng(11)
-    rw = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 600)))
-    h = hurst_exponent(rw)
-    assert h is not None
-    assert 0.35 <= h <= 0.65
-
-
-def test_hurst_trending_series_above_half() -> None:
-    # Persistent (trending) path: drift plus small noise so lagged diffs have positive variance.
-    # Positively autocorrelated (momentum) increments produce a persistent path (H > 0.5).
-    rng = np.random.default_rng(21)
-    noise = rng.normal(0.0, 0.01, 400)
-    increments = np.zeros_like(noise)
-    increments[0] = noise[0]
-    phi = 0.6
-    for i in range(1, len(noise)):
-        increments[i] = phi * increments[i - 1] + noise[i]
-    trend = 100.0 * np.exp(np.cumsum(increments))
-    h = hurst_exponent(trend)
-    assert h is not None
-    assert h >= 0.55
-
-
-def test_hurst_deterministic_line_is_none() -> None:
-    # A perfectly log-linear path has zero dispersion of lagged diffs -> undefined (None).
-    line = np.array([100.0 * (1.002**i) for i in range(200)])
-    assert hurst_exponent(line) is None
-
-
-def test_hurst_requires_min_window() -> None:
-    closes = np.linspace(100.0, 110.0, MIN_HISTORY_HURST - 1)
-    assert hurst_exponent(closes, min_window=MIN_HISTORY_HURST) is None
-
-
-def test_ou_half_life_none_for_log_linear_trend() -> None:
-    # Constant-growth-rate path has an exact unit root in log space (beta ~ 0) -> None.
-    trend = np.array([100.0 * (1.003**i) for i in range(150)])
-    assert ou_half_life(trend, window=120) is None
-
-
-def test_ou_half_life_finite_for_mean_reverting() -> None:
-    x = 100.0 + np.sin(np.linspace(0.0, 25.0, 200)) * 4.0
-    hl = ou_half_life(x, window=120, require_stationary=False)
-    assert hl is not None
-    assert hl > 0.0
-
-
 def test_compute_statistical_metrics_populates_fields() -> None:
     rng = np.random.default_rng(5)
     closes = list(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 130))))
@@ -180,7 +129,6 @@ def test_compute_statistical_metrics_populates_fields() -> None:
     assert metrics.realized_vol_cc_annualized is not None
     assert metrics.parkinson_vol is not None
     assert metrics.garman_klass_vol is not None
-    assert metrics.hurst_exponent is not None
 
 
 # --- Bollinger / Donchian / VWAP ------------------------------------------

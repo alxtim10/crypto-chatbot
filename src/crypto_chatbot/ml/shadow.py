@@ -27,7 +27,6 @@ from crypto_chatbot.schemas.ml import (
     ShadowMonitoringReport,
     ShadowPredictionRecord,
 )
-from crypto_chatbot.schemas.news import SentimentObservation
 
 _NON_GUARANTEE_NOTICE = (
     "Estimasi probabilistik bersifat riset historis & eksperimental; bukan jaminan hasil, "
@@ -110,7 +109,6 @@ class ShadowInferenceEngine:
         snapshot: AnalysisSnapshot,
         candles: Sequence[MarketCandle],
         *,
-        sentiment_observations: Sequence[SentimentObservation] | None = None,
         use_available_time: bool = False,
     ) -> tuple[ShadowPredictionRecord | None, ModelPredictionSummary | None]:
         """Run shadow/promoted prediction cleanly using identical causal feature definitions."""
@@ -153,7 +151,6 @@ class ShadowInferenceEngine:
                 latest_row = extract_latest_production_features(
                     candles,
                     config=config,
-                    sentiment_observations=sentiment_observations,
                     use_available_time=use_available_time,
                 )
             except ValueError:

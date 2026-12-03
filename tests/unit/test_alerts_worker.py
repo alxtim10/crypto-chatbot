@@ -15,16 +15,11 @@ from crypto_chatbot.alerts.config import (
     load_screener_config,
     load_universe,
 )
-from crypto_chatbot.alerts.deadman import AlertDeadManMonitor
 from crypto_chatbot.alerts.sender import TelegramOutboxSender
 from crypto_chatbot.alerts.worker import (
-    build_alert_inline_keyboard,
-    render_settlement_reply,
     run_alert_cycle,
     run_alert_digest,
 )
-from crypto_chatbot.bot.access import AccessController
-from crypto_chatbot.bot.handlers import BotService
 from crypto_chatbot.schemas.analysis import (
     AnalysisSnapshot,
     DealingZone,
@@ -37,11 +32,6 @@ from crypto_chatbot.schemas.analysis import (
     SmcSummary,
     TechnicalMetrics,
     TradeSetup,
-)
-from crypto_chatbot.schemas.llm import (
-    AnalysisResponse,
-    LlmAnalysisNarration,
-    NarrationStatus,
 )
 from crypto_chatbot.schemas.market import MarketType, QualityStatus, Timeframe
 from crypto_chatbot.storage.repositories import (
@@ -242,7 +232,7 @@ class _InMemorySetupRepo:
         self,
         snapshot_id: str,
         *,
-        action: Literal["ambil", "skip"],
+        action: Literal["ambil", "pasang", "skip", "shadow", "shadow_expired"],
         acted_at: datetime | None = None,
     ) -> bool:
         del acted_at
@@ -423,14 +413,14 @@ def test_universe_and_screener_yaml_loading(monkeypatch: pytest.MonkeyPatch) -> 
     assert "INIT/USDT:USDT" in universe
 
     cfg = load_screener_config()
-    assert cfg.is_scalp_mode is True
+    assert cfg.strategy == "v3"
     assert cfg.is_mtf_mode is False
-    assert cfg.timeframes == (Timeframe.M15,)
+    assert cfg.timeframes == (Timeframe.H4,)
     assert cfg.cooldown_for(Timeframe.M15) == timedelta(hours=2)
     assert cfg.cooldown_for(Timeframe.H1) == timedelta(hours=6)
     assert cfg.max_alerts_per_run == 3
-    assert cfg.setup_expiry_minutes == 90
-    assert cfg.dead_man_hours == 1.0
+    assert cfg.setup_expiry_minutes == 240
+    assert cfg.dead_man_hours == 4.0
     assert cfg.effective_dead_man_minutes == 15.0
 
     # Quiet hours WIB wrap (23:00 - 06:00 WIB)
@@ -678,129 +668,5 @@ async def test_outbox_429_retry_per_symbol_isolation_max_cap_and_digest() -> Non
         assert digest.held_alerts_included == 1
         assert "Ringkasan Harian Alert Setup" in digest.message_text
         assert alert_repo.list_held_digest_alerts() == ()
-    finally:
-        await sender.close()
-
-
-@pytest.mark.asyncio
-async def test_inline_callbacks_settlement_reply_and_deadman_monitor() -> None:
-    alert_repo = _InMemoryAlertRepo()
-    setup_repo = _InMemorySetupRepo()
-    snap = _make_snapshot("BTC/USDT:USDT", as_of=BASE_TIME, status=SetupStatus.READY)
-    alert_id = "al-1234567890ab"
-    alert_repo.create_alert(
-        AlertRecord(
-            alert_id=alert_id,
-            run_id="1h:2026-11-28T07:00:00Z",
-            snapshot_id=snap.snapshot_id,
-            params_sha256="abc123",
-            canonical_symbol="BTC/USDT:USDT",
-            timeframe=Timeframe.H1,
-            direction="long",
-            venue="GATE",
-            chat_id=999,
-            status="sent",
-            message_text="test",
-            reply_markup_json=build_alert_inline_keyboard(alert_id),
-            telegram_message_id=5001,
-            created_at=BASE_TIME,
-            sent_at=BASE_TIME,
-        )
-    )
-
-    class _FakeAnalysis:
-        async def analyze(self, sym: str, tf: Timeframe, **kw: Any) -> AnalysisSnapshot:
-            del sym, tf, kw
-            return snap
-
-    class _FakeOutcome:
-        def __init__(self, response: AnalysisResponse) -> None:
-            self.response = response
-
-    class _FakeNarrator:
-        async def narrate_snapshot(self, snapshot: AnalysisSnapshot, **kw: Any) -> _FakeOutcome:
-            del kw
-            return _FakeOutcome(
-                response=AnalysisResponse(
-                    snapshot=snapshot,
-                    narration_status=NarrationStatus.GENERATED,
-                    narration=LlmAnalysisNarration(
-                        summary="Penjelasan berbasis {F1}.",
-                        bullish_scenario="Skenario naik mengikuti {F1}.",
-                        bearish_scenario="Skenario turun jika struktur batal.",
-                        fact_ids=("F1",),
-                    ),
-                )
-            )
-
-    class _FakeMemory:
-        pass
-
-    bot = BotService(
-        access=AccessController((111,)),
-        analysis_service=_FakeAnalysis(),  # type: ignore[arg-type]
-        narrator=_FakeNarrator(),  # type: ignore[arg-type]
-        memory=_FakeMemory(),  # type: ignore[arg-type]
-        alert_repository=alert_repo,
-        setup_repository=setup_repo,
-        clock=lambda: BASE_TIME,
-    )
-
-    # [Ambil] & [Skip] stored in ledger
-    toast_tk, chunks_tk = await bot.handle_alert_callback(111, f"al:tk:{alert_id}")
-    assert "AMBIL" in toast_tk
-    assert setup_repo.user_actions[snap.snapshot_id] == "ambil"
-    assert "AMBIL" in chunks_tk[0]
-
-    toast_sk, _ = await bot.handle_alert_callback(111, f"al:sk:{alert_id}")
-    assert "SKIP" in toast_sk
-    assert setup_repo.user_actions[snap.snapshot_id] == "skip"
-
-    # [Mute 24j] mutes symbol for 24h
-    toast_mt, _ = await bot.handle_alert_callback(111, f"al:mt:{alert_id}")
-    assert "24" in toast_mt
-    st = alert_repo.get_symbol_state("BTC/USDT:USDT", Timeframe.H1)
-    assert st is not None
-    assert st.muted_until == BASE_TIME + timedelta(hours=24)
-
-    # [Detail] renders deterministic snapshot
-    toast_dt, chunks_dt = await bot.handle_alert_callback(111, f"al:dt:{alert_id}")
-    assert "Detail" in toast_dt
-    assert "BTC/USDT:USDT" in chunks_dt[0]
-
-    # Settlement thread reply text
-    rec = TradeSetupRecord(
-        snapshot_id=snap.snapshot_id,
-        venue="gate",
-        canonical_symbol="BTC/USDT:USDT",
-        timeframe=Timeframe.H1,
-        as_of=BASE_TIME,
-        status="ready",
-        bias="long",
-        reference_price=100.0,
-    )
-    reply_txt = render_settlement_reply(
-        rec,
-        outcome_status="tp2_hit",
-        realized_r=2.0,
-        settled_at=BASE_TIME + timedelta(hours=3),
-    )
-    assert "TP2 TERCAPAI" in reply_txt
-    assert "+2,00R" in reply_txt
-
-    # Dead-man monitor sends 🔧 when no completed run in 2h, avoids duplicate spam
-    sender, dm_sent, _ = _make_fake_sender()
-    try:
-        monitor = AlertDeadManMonitor(
-            alert_repo=alert_repo,
-            sender=sender,
-            chat_id=999,
-            max_silence_hours=2.0,
-            clock=lambda: BASE_TIME + timedelta(hours=3),
-        )
-        assert await monitor.check_once() is True
-        assert "🔧" in dm_sent[0]["text"]
-        # Second check immediately after does NOT spam
-        assert await monitor.check_once() is False
     finally:
         await sender.close()

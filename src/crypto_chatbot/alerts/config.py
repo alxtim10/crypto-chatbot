@@ -11,7 +11,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from crypto_chatbot.market_data.symbols import SymbolError, resolve_default_perp_symbol
-from crypto_chatbot.scalp.config import ScalpConfig
 from crypto_chatbot.schemas.market import Timeframe
 
 WIB = timezone(timedelta(hours=7))
@@ -150,26 +149,25 @@ class MtfTimeframesConfig(BaseModel):
 
 
 class ScreenerConfig(BaseModel):
-    """Typed configuration loaded from `config/screener.yaml` (supports scalp_v1, MTF & legacy)."""
+    """Typed configuration loaded from `config/screener.yaml` (supports v3, MTF & sweep_v1)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    strategy: Literal["scalp_v1", "swing_mtf"] = "swing_mtf"
+    strategy: Literal["v3", "swing_mtf", "sweep_v1"] = "v3"
     cadence_minutes: int = Field(default=15, ge=1)
-    timeframes: tuple[Timeframe, ...] = (Timeframe.M15,)
+    timeframes: tuple[Timeframe, ...] = (Timeframe.H4,)
     mtf_timeframes: MtfTimeframesConfig | None = None
     cooldown_minutes: float | None = Field(default=None, ge=0.0)
     cooldown_hours: dict[str, float] = Field(
-        default_factory=lambda: {"15m": 2.0, "1h": 6.0, "4h": 12.0, "1d": 24.0}
+        default_factory=lambda: {"15m": 2.0, "1h": 6.0, "4h": 12.0}
     )
     default_cooldown_hours: float = Field(default=2.0, ge=0.0)
-    max_alerts_per_run: int = Field(default=4, ge=1)
-    setup_expiry_minutes: int = Field(default=90, ge=5)
+    max_alerts_per_run: int = Field(default=3, ge=1)
+    setup_expiry_minutes: int = Field(default=240, ge=5)
     quiet_hours_wib: QuietHoursWib = Field(default_factory=QuietHoursWib)
-    dead_man_hours: float = Field(default=1.0, gt=0.0)
+    dead_man_hours: float = Field(default=4.0, gt=0.0)
     dead_man_minutes: float | None = Field(default=None, gt=0.0)
     universe_path: str = "config/universe.txt"
-    scalp: ScalpConfig = Field(default_factory=ScalpConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -229,10 +227,6 @@ class ScreenerConfig(BaseModel):
         return tuple(dict.fromkeys(Timeframe(item) for item in raw_items))
 
     @property
-    def is_scalp_mode(self) -> bool:
-        return self.strategy == "scalp_v1"
-
-    @property
     def is_mtf_mode(self) -> bool:
         return self.strategy == "swing_mtf" and self.mtf_timeframes is not None
 
@@ -240,14 +234,10 @@ class ScreenerConfig(BaseModel):
     def effective_dead_man_minutes(self) -> float:
         if self.dead_man_minutes is not None:
             return float(self.dead_man_minutes)
-        if self.is_scalp_mode:
-            return 15.0
         return float(self.dead_man_hours) * 60.0
 
     @property
     def effective_universe_path(self) -> str:
-        if self.is_scalp_mode:
-            return self.scalp.universe_path
         return self.universe_path
 
     def cooldown_for(self, timeframe: Timeframe) -> timedelta:
@@ -384,31 +374,6 @@ def _read_env_file_values(env_path: Path = Path(".env")) -> dict[str, str]:
     return out
 
 
-def _apply_scalp_position_env(cfg_dict: dict[str, Any]) -> None:
-    """Populate `scalp.position` from `SCALP_EQUITY_USD` / `SCALP_RISK_PER_TRADE_PCT`."""
-    env_file_vals = _read_env_file_values()
-    raw_eq = os.environ.get("SCALP_EQUITY_USD", "").strip() or env_file_vals.get(
-        "SCALP_EQUITY_USD", ""
-    )
-    raw_risk = os.environ.get("SCALP_RISK_PER_TRADE_PCT", "").strip() or env_file_vals.get(
-        "SCALP_RISK_PER_TRADE_PCT", ""
-    )
-    if not raw_eq and not raw_risk:
-        return
-    scalp_map = cfg_dict.get("scalp")
-    if not isinstance(scalp_map, dict):
-        scalp_map = {}
-        cfg_dict["scalp"] = scalp_map
-    pos_map = scalp_map.get("position")
-    if not isinstance(pos_map, dict):
-        pos_map = {}
-        scalp_map["position"] = pos_map
-    if raw_eq:
-        pos_map["equity_usd"] = float(raw_eq)
-    if raw_risk:
-        pos_map["risk_per_trade_pct"] = float(raw_risk)
-
-
 def load_screener_config(path: Path | str | None = None) -> ScreenerConfig:
     """Load `ScreenerConfig` from YAML file (defaults to `config/screener.yaml`) + env overrides."""
     target = Path(path) if path is not None else DEFAULT_SCREENER_CONFIG_PATH
@@ -417,5 +382,4 @@ def load_screener_config(path: Path | str | None = None) -> ScreenerConfig:
     if resolved is not None:
         raw_data = _parse_simple_yaml(resolved.read_text(encoding="utf-8"))
     _apply_quiet_hours_env(raw_data)
-    _apply_scalp_position_env(raw_data)
     return ScreenerConfig.model_validate(raw_data)

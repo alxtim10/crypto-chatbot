@@ -45,20 +45,13 @@ class Timeframe(StrEnum):
         return _TIMEFRAME_DURATIONS[self]
 
 
-PRIMARY_TIMEFRAMES: frozenset[Timeframe] = frozenset(
-    {Timeframe.M15, Timeframe.H1, Timeframe.H4, Timeframe.D1}
-)
+PRIMARY_TIMEFRAMES: frozenset[Timeframe] = frozenset({Timeframe.M15, Timeframe.H1, Timeframe.H4})
 
 TRADING_STYLE_ALIASES: dict[str, Timeframe] = {
-    "scalp": Timeframe.M15,
-    "scalping": Timeframe.M15,
-    "intraday": Timeframe.H1,
-    "daytrade": Timeframe.H1,
+    "sweep": Timeframe.M15,
+    "intraday": Timeframe.M15,
     "hourly": Timeframe.H1,
     "swing": Timeframe.H4,
-    "position": Timeframe.D1,
-    "macro": Timeframe.D1,
-    "daily": Timeframe.D1,
 }
 
 TRADING_STYLE_LABELS: dict[Timeframe, str] = {

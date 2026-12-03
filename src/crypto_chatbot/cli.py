@@ -27,13 +27,6 @@ from crypto_chatbot.analysis.backtest import (
     write_decision_log_jsonl,
 )
 from crypto_chatbot.analysis.forward_proof import freeze_variant_params
-from crypto_chatbot.analysis.momentum_screener import (
-    DEFAULT_MIN_VOLUME_24H_USD,
-    DEFAULT_TOP_PER_SIDE,
-    render_momentum_screener_report,
-    screen_momentum_movers,
-)
-from crypto_chatbot.analysis.pine_export import generate_pine_script
 from crypto_chatbot.analysis.scanner import (
     DEFAULT_SCAN_BASKET,
     render_market_scan_report,
@@ -41,13 +34,6 @@ from crypto_chatbot.analysis.scanner import (
 )
 from crypto_chatbot.analysis.service import AnalysisService, build_analysis_snapshot
 from crypto_chatbot.analysis.setup import evaluate_setup_against_candles
-from crypto_chatbot.analysis.whale_tracker import (
-    WhaleWatchlistManager,
-    aggregate_whale_positions,
-    format_whale_overview_telegram,
-    format_whale_wallet_telegram,
-    format_whale_watchlist_telegram,
-)
 from crypto_chatbot.app import run_bot
 from crypto_chatbot.bot.templates import render_compact_snapshot, render_deterministic_snapshot
 from crypto_chatbot.config import ConfigError, load_settings
@@ -63,7 +49,6 @@ from crypto_chatbot.market_data.fallback_provider import (
     normalize_exchange_chain,
 )
 from crypto_chatbot.market_data.gate_risk_tiers import GateRiskTiersClient
-from crypto_chatbot.market_data.macro_provider import DxyMarketDataProvider
 from crypto_chatbot.market_data.orderbook import normalize_order_book_payload
 from crypto_chatbot.market_data.quality import normalize_ohlcv_rows
 from crypto_chatbot.market_data.symbols import (
@@ -72,10 +57,6 @@ from crypto_chatbot.market_data.symbols import (
     resolve_default_perp_symbol,
     resolve_mvp_spot_symbol,
     resolve_symbol,
-)
-from crypto_chatbot.market_data.tradingview import parse_ai_agent_lens_packet
-from crypto_chatbot.market_data.whale_provider import (
-    WhaleDataProvider,
 )
 from crypto_chatbot.ml.experiment import run_offline_experiment
 from crypto_chatbot.ml.meta_labels import (
@@ -89,7 +70,6 @@ from crypto_chatbot.ml.trials import (
     TrialRecord,
     TrialRegistry,
 )
-from crypto_chatbot.news.pipeline import build_sentiment_observations, deduplicate_articles
 from crypto_chatbot.ops import (
     BackupError,
     check_database_health,
@@ -102,34 +82,24 @@ from crypto_chatbot.schemas.market import (
     MULTI_STYLE_SCAN_TIMEFRAMES,
     PRIMARY_TIMEFRAMES,
     MarketType,
-    QualityStatus,
     Timeframe,
     resolve_primary_timeframe,
 )
 from crypto_chatbot.schemas.ml import MlExperimentConfig
-from crypto_chatbot.schemas.news import RawNewsItem, SentimentObservation
-from crypto_chatbot.schemas.tradingview import TradingViewPacket
-from crypto_chatbot.schemas.whale import NetworkType
 from crypto_chatbot.storage.database import create_db_engine, init_db
 from crypto_chatbot.storage.repositories import (
     ContractStatsRepository,
     DerivativesRepository,
-    FearGreedRepository,
     MarketRepository,
-    NewsRepository,
     PostgresContractStatsRepository,
     PostgresDerivativesRepository,
-    PostgresFearGreedRepository,
     PostgresGateIngestRepository,
     PostgresMarketRepository,
     PostgresMlExperimentRepository,
     PostgresModelPredictionRepository,
-    PostgresNewsRepository,
     PostgresSetupLogRepository,
-    PostgresTradingViewRepository,
     PostgresUserMemoryRepository,
     SetupLogRepository,
-    TradingViewRepository,
 )
 
 
@@ -140,7 +110,6 @@ def _check_config() -> int:
         print(exc, file=sys.stderr)
         return 1
     print("Configuration OK")
-    print(f"  gemini_model: {settings.gemini_model}")
     print(f"  allowed_telegram_user_ids: {len(settings.allowed_telegram_user_ids)} configured")
     return 0
 
@@ -161,10 +130,7 @@ def _build_repositories_from_env() -> tuple[
     MarketRepository,
     DerivativesRepository,
     SetupLogRepository,
-    TradingViewRepository,
-    NewsRepository,
     ContractStatsRepository,
-    FearGreedRepository,
     Any,
 ]:
     database_url = _resolve_optional_database_url()
@@ -176,34 +142,9 @@ def _build_repositories_from_env() -> tuple[
         PostgresMarketRepository(engine),
         PostgresDerivativesRepository(engine),
         PostgresSetupLogRepository(engine),
-        PostgresTradingViewRepository(engine),
-        PostgresNewsRepository(engine),
         PostgresContractStatsRepository(engine),
-        PostgresFearGreedRepository(engine),
         engine,
     )
-
-
-def _build_sentiment_read_repositories() -> tuple[
-    NewsRepository | None,
-    ContractStatsRepository | None,
-    FearGreedRepository | None,
-    Any,
-]:
-    """Best-effort read-only sentiment DB repos for CLI `analyze` when DATABASE_URL is set."""
-    database_url = _resolve_optional_database_url()
-    if not database_url:
-        return None, None, None, None
-    try:
-        engine = create_db_engine(database_url)
-        return (
-            PostgresNewsRepository(engine),
-            PostgresContractStatsRepository(engine),
-            PostgresFearGreedRepository(engine),
-            engine,
-        )
-    except Exception:
-        return None, None, None, None
 
 
 def _load_derivatives_fixture(
@@ -339,13 +280,9 @@ def _analyze_from_fixture(
     timeframe: Timeframe,
     fixture_path: Path,
     derivatives_fixture_path: Path | None,
-    tradingview_fixture_path: Path | None,
-    news_fixture_path: Path | None,
     repository: MarketRepository | None,
     derivatives_repository: DerivativesRepository | None,
     setup_repository: SetupLogRepository | None = None,
-    tradingview_repository: TradingViewRepository | None = None,
-    news_repository: NewsRepository | None = None,
 ) -> AnalysisSnapshot:
     mapping = resolve_mvp_spot_symbol(symbol)
     batch, received_time = _load_fixture_batch(
@@ -364,55 +301,15 @@ def _analyze_from_fixture(
         if derivatives_fixture_path is not None
         else None
     )
-    tv_packet: TradingViewPacket | None = None
-    if tradingview_fixture_path is not None:
-        if not tradingview_fixture_path.is_file():
-            raise ValueError(f"tradingview fixture file not found: {tradingview_fixture_path}")
-        tv_raw = json.loads(tradingview_fixture_path.read_text(encoding="utf-8"))
-        if not isinstance(tv_raw, dict):
-            raise ValueError("tradingview fixture must be a JSON object")
-        tv_received_raw = tv_raw.get("received_time")
-        tv_received = (
-            datetime.fromisoformat(tv_received_raw)
-            if isinstance(tv_received_raw, str) and tv_received_raw.strip()
-            else received_time
-        )
-        tv_packet = parse_ai_agent_lens_packet(
-            tv_raw,
-            received_time=tv_received,
-            now=tv_received,
-        )
-    news_observations: tuple[SentimentObservation, ...] | None = None
-    if news_fixture_path is not None:
-        if not news_fixture_path.is_file():
-            raise ValueError(f"news fixture file not found: {news_fixture_path}")
-        raw_news_json = json.loads(news_fixture_path.read_text(encoding="utf-8"))
-        raw_items_list = (
-            raw_news_json.get("articles") if isinstance(raw_news_json, dict) else raw_news_json
-        )
-        if not isinstance(raw_items_list, list):
-            raise ValueError("news fixture must be a JSON array or object containing 'articles'")
-        raw_items = [RawNewsItem.model_validate(item) for item in raw_items_list]
-        articles, _ = deduplicate_articles(raw_items)
-        news_observations = build_sentiment_observations(articles)
-        if news_repository is not None:
-            if articles:
-                news_repository.save_articles(articles)
-            if news_observations:
-                news_repository.save_observations(news_observations)
 
     snapshot = build_analysis_snapshot(
         batch,
         derivatives_context=derivatives_context,
-        tradingview_packet=tv_packet,
-        news_observations=news_observations,
     )
     if repository is not None:
         if batch.candles:
             repository.save_candles(batch.candles)
         repository.save_snapshot(snapshot)
-    if tradingview_repository is not None and tv_packet is not None:
-        tradingview_repository.save_packet(tv_packet)
     if setup_repository is not None and snapshot.trade_setup is not None:
         setup_repository.save_setup(snapshot, snapshot.trade_setup)
     return snapshot
@@ -473,10 +370,7 @@ async def _analyze_live(
     repository: MarketRepository | None,
     derivatives_repository: DerivativesRepository | None,
     setup_repository: SetupLogRepository | None = None,
-    tradingview_repository: TradingViewRepository | None = None,
-    news_repository: NewsRepository | None = None,
     contract_stats_repository: ContractStatsRepository | None = None,
-    fear_greed_repository: FearGreedRepository | None = None,
 ) -> AnalysisSnapshot:
     chain = _resolve_exchange_chain_from_env()
     provider, deriv_provider = build_futures_providers(
@@ -485,7 +379,6 @@ async def _analyze_live(
         gate_direct_candles=_resolve_gate_direct_candles_from_env(),
     )
     bybit_provider = BybitDerivativesProvider() if "binance" in chain else None
-    dxy_provider = DxyMarketDataProvider() if include_derivatives else None
     risk_tiers_client = GateRiskTiersClient() if "gate" in chain else None
     try:
         service = AnalysisService(
@@ -495,11 +388,7 @@ async def _analyze_live(
             bybit_provider=bybit_provider if include_derivatives else None,
             derivatives_repository=derivatives_repository,
             setup_repository=setup_repository,
-            tradingview_repository=tradingview_repository,
-            news_repository=news_repository,
             contract_stats_repository=contract_stats_repository,
-            fear_greed_repository=fear_greed_repository,
-            dxy_provider=dxy_provider,
             risk_tiers_client=risk_tiers_client,
             resample_from=_resolve_resample_from_env(),
         )
@@ -517,8 +406,6 @@ async def _analyze_live(
             await risk_tiers_client.close()
         if bybit_provider is not None:
             await bybit_provider.close()
-        if dxy_provider is not None:
-            await dxy_provider.close()
 
 
 def _parse_primary_timeframe(timeframe_raw: str) -> Timeframe:
@@ -559,28 +446,15 @@ def _run_analyze(
         repository: MarketRepository | None = None
         derivatives_repository: DerivativesRepository | None = None
         setup_repository: SetupLogRepository | None = None
-        tradingview_repository: TradingViewRepository | None = None
-        news_repository: NewsRepository | None = None
         contract_stats_repository: ContractStatsRepository | None = None
-        fear_greed_repository: FearGreedRepository | None = None
         if persist:
             (
                 repository,
                 derivatives_repository,
                 setup_repository,
-                tradingview_repository,
-                news_repository,
                 contract_stats_repository,
-                fear_greed_repository,
                 engine,
             ) = _build_repositories_from_env()
-        elif fixture_path is None:
-            (
-                news_repository,
-                contract_stats_repository,
-                fear_greed_repository,
-                engine,
-            ) = _build_sentiment_read_repositories()
 
         if fixture_path is not None:
             snapshot = _analyze_from_fixture(
@@ -588,13 +462,9 @@ def _run_analyze(
                 timeframe=timeframe,
                 fixture_path=fixture_path,
                 derivatives_fixture_path=derivatives_fixture_path,
-                tradingview_fixture_path=tradingview_fixture_path,
-                news_fixture_path=news_fixture_path,
                 repository=repository,
                 derivatives_repository=derivatives_repository,
                 setup_repository=setup_repository,
-                tradingview_repository=tradingview_repository,
-                news_repository=news_repository,
             )
         else:
             snapshot = asyncio.run(
@@ -606,10 +476,7 @@ def _run_analyze(
                     repository=repository,
                     derivatives_repository=derivatives_repository,
                     setup_repository=setup_repository,
-                    tradingview_repository=tradingview_repository,
-                    news_repository=news_repository,
                     contract_stats_repository=contract_stats_repository,
-                    fear_greed_repository=fear_greed_repository,
                 )
             )
     except (SymbolError, ValueError, json.JSONDecodeError) as exc:
@@ -662,8 +529,6 @@ def _resolve_alert_chat_id(explicit_chat_id: int | None = None) -> int | None:
 def _run_settle_setups(max_bars: int = 24, strategy: str | None = None) -> int:
     from crypto_chatbot.alerts.sender import TelegramOutboxSender
     from crypto_chatbot.alerts.worker import render_settlement_reply
-    from crypto_chatbot.scalp.alerts import render_scalp_settlement_reply
-    from crypto_chatbot.scalp.settlement import ScalpTradeSpec, settle_scalp_trade_1m
     from crypto_chatbot.storage.repositories import PostgresAlertRepository
 
     try:
@@ -697,56 +562,6 @@ def _run_settle_setups(max_bars: int = 24, strategy: str | None = None) -> int:
                 resolved_market_type = (
                     MarketType.PERPETUAL if ":" in rec.canonical_symbol else MarketType.SPOT
                 )
-
-            if rec.strategy == "scalp_v1" and (
-                rec.entry_mid is not None
-                and rec.stop_loss is not None
-                and rec.tp1 is not None
-                and rec.tp2 is not None
-                and rec.bias in ("long", "short")
-            ):
-                candles_1m = market_repo.load_candles(
-                    venue=rec.venue,
-                    canonical_symbol=rec.canonical_symbol,
-                    market_type=resolved_market_type,
-                    timeframe=Timeframe.M1,
-                    start_open_time=rec.as_of,
-                )
-                scalp_spec = ScalpTradeSpec(
-                    direction="long" if rec.bias == "long" else "short",
-                    entry_limit=rec.entry_mid,
-                    stop_loss=rec.stop_loss,
-                    tp1=rec.tp1,
-                    tp2=rec.tp2,
-                    signal_time_utc=rec.as_of,
-                )
-                scalp_out = settle_scalp_trade_1m(scalp_spec, candles_1m)
-                outcome_status = scalp_out.status.value
-                settled_at = scalp_out.exit_time_utc if scalp_out.is_final else None
-                realized_r = scalp_out.net_r if scalp_out.is_final else None
-                if outcome_status != rec.outcome_status or settled_at != rec.settled_at:
-                    setup_repo.update_settlement(
-                        rec.snapshot_id,
-                        outcome_status=outcome_status,
-                        settled_at=settled_at,
-                        realized_r=realized_r,
-                    )
-                    updated += 1
-                    chat_id = rec.telegram_chat_id
-                    msg_id = rec.telegram_message_id
-                    if chat_id is None or msg_id is None:
-                        linked = alert_repo.get_alert_by_snapshot_id(rec.snapshot_id)
-                        if linked is not None:
-                            chat_id = chat_id or linked.chat_id
-                            msg_id = msg_id or linked.telegram_message_id
-                    if chat_id is not None and msg_id is not None:
-                        reply_html = render_scalp_settlement_reply(
-                            canonical_symbol=rec.canonical_symbol,
-                            snapshot_id=rec.snapshot_id,
-                            outcome=scalp_out,
-                        )
-                        replies_to_send.append((chat_id, msg_id, reply_html))
-                continue
 
             future_candles = market_repo.load_candles(
                 venue=rec.venue,
@@ -927,27 +742,6 @@ def _run_health_check(*, database_url: str | None) -> int:
     return 0 if (config_ok and db_ok) else 1
 
 
-def _load_news_observations_from_fixture(
-    news_fixture_path: Path | None,
-) -> tuple[SentimentObservation, ...] | None:
-    if news_fixture_path is None:
-        return None
-    if not news_fixture_path.is_file():
-        raise ValueError(f"news fixture file not found: {news_fixture_path}")
-    raw_news_json = json.loads(news_fixture_path.read_text(encoding="utf-8"))
-    raw_items_list = (
-        raw_news_json.get("articles") if isinstance(raw_news_json, dict) else raw_news_json
-    )
-    if not isinstance(raw_items_list, list):
-        raise ValueError("news fixture must be a JSON array or object containing 'articles'")
-    raw_items = [RawNewsItem.model_validate(item) for item in raw_items_list]
-    articles, _ = deduplicate_articles(raw_items)
-    return build_sentiment_observations(articles)
-
-
-logger = logging.getLogger(__name__)
-
-
 def _record_cli_trial(
     trial: TrialRecord,
     *,
@@ -965,7 +759,9 @@ def _record_cli_trial(
     try:
         registry.record_trial(trial)
     except Exception:
-        logger.debug("Trial registry recording skipped due to storage error", exc_info=True)
+        logging.getLogger(__name__).debug(
+            "Trial registry recording skipped due to storage error", exc_info=True
+        )
 
 
 def _run_ml_experiment(
@@ -1018,14 +814,10 @@ def _run_ml_experiment(
             received_time=received_time,
             now=received_time,
         )
-        news_obs = _load_news_observations_from_fixture(news_fixture_path)
         if target == "meta":
             meta_ds = build_meta_label_dataset(
                 {mapping.canonical_symbol: batch.candles},
                 timeframe=timeframe,
-                sentiment_by_symbol=(
-                    {mapping.canonical_symbol: news_obs} if news_obs is not None else None
-                ),
             )
             meta_res = run_meta_labeling_experiment(meta_ds)
             if as_json:
@@ -1046,7 +838,6 @@ def _run_ml_experiment(
         report = run_offline_experiment(
             batch.candles,
             config=config,
-            sentiment_observations=news_obs,
         )
 
         if persist:
@@ -1498,63 +1289,6 @@ def _run_backtest(
     return 0
 
 
-def _run_pine(
-    *,
-    symbol_raw: str,
-    timeframe_raw: str,
-    fixture_path: Path | None,
-    out_path: Path | None,
-) -> int:
-    try:
-        mapping = (
-            resolve_mvp_spot_symbol(symbol_raw)
-            if fixture_path is not None
-            else resolve_default_perp_symbol(symbol_raw)
-        )
-        timeframe = _parse_primary_timeframe(timeframe_raw)
-
-        if fixture_path is not None:
-            snapshot = _analyze_from_fixture(
-                symbol=mapping.canonical_symbol,
-                timeframe=timeframe,
-                fixture_path=fixture_path,
-                derivatives_fixture_path=None,
-                tradingview_fixture_path=None,
-                news_fixture_path=None,
-                repository=None,
-                derivatives_repository=None,
-            )
-        else:
-            snapshot = asyncio.run(
-                _analyze_live(
-                    symbol=mapping.canonical_symbol,
-                    timeframe=timeframe,
-                    include_mtf=True,
-                    include_derivatives=True,
-                    repository=None,
-                    derivatives_repository=None,
-                )
-            )
-    except (SymbolError, ValueError, json.JSONDecodeError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if snapshot.quality_status is QualityStatus.INSUFFICIENT_DATA:
-        print(
-            f"Error: INSUFFICIENT_DATA for {snapshot.canonical_symbol} {snapshot.timeframe.value}",
-            file=sys.stderr,
-        )
-        return 1
-
-    script = generate_pine_script(snapshot)
-    if out_path is not None:
-        out_path.write_text(script, encoding="utf-8")
-        print(f"Pine Script written to {out_path}")
-    else:
-        print(script, end="")
-    return 0
-
-
 async def _run_scan_live(
     *,
     symbols: Sequence[str],
@@ -1568,13 +1302,11 @@ async def _run_scan_live(
         gate_direct_candles=_resolve_gate_direct_candles_from_env(),
     )
     bybit_provider = BybitDerivativesProvider() if "binance" in chain else None
-    dxy_provider = DxyMarketDataProvider()
     try:
         service = AnalysisService(
             provider=provider,
             derivatives_provider=deriv_provider,
             bybit_provider=bybit_provider,
-            dxy_provider=dxy_provider,
         )
         return await scan_market_setups(
             service,
@@ -1585,7 +1317,6 @@ async def _run_scan_live(
     finally:
         await provider.close()
         await deriv_provider.close()
-        await dxy_provider.close()
         if bybit_provider is not None:
             await bybit_provider.close()
 
@@ -1625,123 +1356,6 @@ def _run_scan(
         print(report.model_dump_json(indent=2))
     else:
         print(render_market_scan_report(report, html_mode=False))
-    return 0
-
-
-async def _run_screen_live(
-    *,
-    side: Any,
-    min_vol: float,
-    top_per_side: int,
-) -> Any:
-    chain = _resolve_exchange_chain_from_env()
-    provider, deriv_provider = build_futures_providers(
-        chain,
-        cooldown_minutes=_resolve_venue_cooldown_from_env(),
-        gate_direct_candles=_resolve_gate_direct_candles_from_env(),
-    )
-    bybit_provider = BybitDerivativesProvider() if "binance" in chain else None
-    dxy_provider = DxyMarketDataProvider()
-    try:
-        service = AnalysisService(
-            provider=provider,
-            derivatives_provider=deriv_provider,
-            bybit_provider=bybit_provider,
-            dxy_provider=dxy_provider,
-        )
-        return await screen_momentum_movers(
-            service,
-            side=side,
-            min_volume_usd=min_vol,
-            top_per_side=top_per_side,
-        )
-    finally:
-        await provider.close()
-        await deriv_provider.close()
-        await dxy_provider.close()
-        if bybit_provider is not None:
-            await bybit_provider.close()
-
-
-def _run_screen(
-    *,
-    side: Any,
-    min_vol: float,
-    top_per_side: int,
-    as_json: bool,
-) -> int:
-    try:
-        report = asyncio.run(
-            _run_screen_live(
-                side=side,
-                min_vol=min_vol,
-                top_per_side=top_per_side,
-            )
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if as_json:
-        print(report.model_dump_json(indent=2))
-    else:
-        print(render_momentum_screener_report(report, html_mode=False))
-    return 0
-
-
-async def _run_whale_live(
-    *,
-    symbol: str | None,
-    wallet: str | None,
-    list_wallets: bool,
-) -> tuple[str, dict[str, Any]]:
-    manager = WhaleWatchlistManager()
-    if list_wallets:
-        entries = manager.list_entries()
-        text = format_whale_watchlist_telegram(entries, html_mode=False)
-        json_data = {"wallets": [e.model_dump(mode="json") for e in entries]}
-        return text, json_data
-
-    provider = WhaleDataProvider()
-    if wallet:
-        profile = await provider.get_wallet_profile(wallet)
-        text = format_whale_wallet_telegram(profile, html_mode=False)
-        json_data = profile.model_dump(mode="json")
-        return text, json_data
-
-    sym = symbol or "BTC"
-    entries = manager.list_entries()
-    targets = [(e.address, e.label) for e in entries if e.network == NetworkType.EVM]
-    positions = await provider.get_positions_for_symbol(sym, wallets=targets)
-    overview = aggregate_whale_positions(sym, positions)
-    text = format_whale_overview_telegram(overview, html_mode=False)
-    json_data = overview.model_dump(mode="json")
-    return text, json_data
-
-
-def _run_whale(
-    *,
-    symbol: str | None,
-    wallet: str | None,
-    list_wallets: bool,
-    as_json: bool,
-) -> int:
-    try:
-        text, json_data = asyncio.run(
-            _run_whale_live(
-                symbol=symbol,
-                wallet=wallet,
-                list_wallets=list_wallets,
-            )
-        )
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if as_json:
-        print(json.dumps(json_data, indent=2, default=str))
-    else:
-        print(text)
     return 0
 
 
@@ -1866,6 +1480,8 @@ def _run_ingest_gate_history(
     to_ym: str,
     types_raw: str,
     data_dir: Path,
+    processed_dir: Path | None = Path("data/processed/gate"),
+    no_db: bool = False,
     validate_contiguity: bool,
     as_json: bool,
     database_url: str | None,
@@ -1893,22 +1509,29 @@ def _run_ingest_gate_history(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    resolved_url = database_url or os.environ.get("DATABASE_URL")
-    if not resolved_url:
-        try:
-            settings = load_settings()
-            resolved_url = settings.database_url.get_secret_value()
-        except Exception:
-            resolved_url = None
-    if not resolved_url:
-        print("Error: DATABASE_URL is required for ingest-gate-history.", file=sys.stderr)
-        return 1
-
-    engine = create_db_engine(resolved_url)
-    init_db(engine)
-    market_repo = PostgresMarketRepository(engine)
-    deriv_repo = PostgresDerivativesRepository(engine)
-    ledger_repo = PostgresGateIngestRepository(engine)
+    engine = None
+    market_repo = None
+    deriv_repo = None
+    ledger_repo = None
+    if not no_db:
+        resolved_url = database_url or os.environ.get("DATABASE_URL")
+        if not resolved_url:
+            try:
+                settings = load_settings()
+                resolved_url = settings.database_url.get_secret_value()
+            except Exception:
+                resolved_url = None
+        if not resolved_url:
+            print(
+                "Error: DATABASE_URL is required (or pass --no-db for Parquet only).",
+                file=sys.stderr,
+            )
+            return 1
+        engine = create_db_engine(resolved_url)
+        init_db(engine)
+        market_repo = PostgresMarketRepository(engine)
+        deriv_repo = PostgresDerivativesRepository(engine)
+        ledger_repo = PostgresGateIngestRepository(engine)
 
     async def _run_async() -> dict[str, Any]:
         need_multipliers = any(
@@ -1941,12 +1564,16 @@ def _run_ingest_gate_history(
         finally:
             await ingestor.close()
 
+        parquet_cov: list[dict[str, Any]] = []
+
         return {
             "files_processed": summary.files_processed,
             "downloaded_files": summary.downloaded_files,
             "skipped_files": summary.skipped_files,
             "inserted_rows": summary.inserted_rows,
             "missing_files": summary.missing_files,
+            "parquet_files": len(parquet_cov),
+            "parquet_coverage": parquet_cov,
             "results": [
                 {
                     "dataset": r.dataset,
@@ -1969,7 +1596,8 @@ def _run_ingest_gate_history(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
 
     if as_json:
         print(json.dumps(payload, indent=2))
@@ -2042,61 +1670,6 @@ def _run_sync_gate_funding(
         print(f"sync-gate-funding ({days}d): symbols={len(counts)} total_inserted={total}")
         for sym, count in counts.items():
             print(f"- {sym}: {count}")
-    return 0
-
-
-def _run_sync_fear_greed(
-    *,
-    limit: int,
-    as_json: bool,
-    database_url: str | None,
-) -> int:
-    from crypto_chatbot.news.fear_greed import FearGreedClient, sync_fear_greed
-
-    resolved_url = database_url or os.environ.get("DATABASE_URL")
-    if not resolved_url:
-        try:
-            settings = load_settings()
-            resolved_url = settings.database_url.get_secret_value()
-        except Exception:
-            resolved_url = None
-    if not resolved_url:
-        print("Error: DATABASE_URL is required for sync-fear-greed.", file=sys.stderr)
-        return 1
-
-    engine = create_db_engine(resolved_url)
-    init_db(engine)
-    repo = PostgresFearGreedRepository(engine)
-
-    async def _run_async() -> Any:
-        client = FearGreedClient()
-        try:
-            return await sync_fear_greed(client=client, repository=repo, limit=limit)
-        finally:
-            await client.close()
-
-    try:
-        res = asyncio.run(_run_async())
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        engine.dispose()
-
-    payload = {
-        "fetched_rows": res.fetched_rows,
-        "inserted_rows": res.inserted_rows,
-        "skipped_duplicates": res.skipped_duplicates,
-        "latest_value": res.latest.value if res.latest else None,
-        "latest_classification": res.latest.classification if res.latest else None,
-    }
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
-            f"sync-fear-greed: fetched={res.fetched_rows}, inserted={res.inserted_rows}, "
-            f"dupes={res.skipped_duplicates}"
-        )
     return 0
 
 
@@ -2194,145 +1767,6 @@ def _run_resample_parity(
     return 0
 
 
-def _run_sync_news(
-    *,
-    source: str,
-    as_json: bool,
-    database_url: str | None,
-) -> int:
-    from crypto_chatbot.news.ingestor import PublicRssNewsClient, sync_public_rss_news
-    from crypto_chatbot.storage.database import create_db_engine, init_db
-    from crypto_chatbot.storage.repositories import PostgresNewsRepository
-
-    src = source.strip().lower()
-    if src == "cryptopanic":
-        print(
-            "Error: CryptoPanic API live endpoints return HTTP 403 Cloudflare challenge "
-            "without a verified CRYPTOPANIC_API_KEY; use --source rss instead.",
-            file=sys.stderr,
-        )
-        return 1
-    if src != "rss":
-        print(f"Error: unsupported news source '{source}' (expected: rss)", file=sys.stderr)
-        return 1
-
-    try:
-        db_url = _resolve_database_url(database_url)
-    except ConfigError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    engine = create_db_engine(db_url)
-    init_db(engine)
-    repo = PostgresNewsRepository(engine)
-
-    async def _run_async() -> tuple[int, int, int, int, int, int]:
-        client = PublicRssNewsClient()
-        try:
-            summary, _arts, _obs = await sync_public_rss_news(client=client, repository=repo)
-            return (
-                summary.feeds_attempted,
-                summary.feeds_succeeded,
-                summary.dedup_articles,
-                summary.inserted_articles,
-                summary.inserted_observations,
-                summary.inserted_snapshots,
-            )
-        finally:
-            await client.close()
-
-    try:
-        attempted, ok, dedup, ins_art, ins_obs, ins_snap = asyncio.run(_run_async())
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        engine.dispose()
-
-    payload = {
-        "source": "rss",
-        "feeds_attempted": attempted,
-        "feeds_succeeded": ok,
-        "dedup_articles": dedup,
-        "inserted_articles": ins_art,
-        "inserted_observations": ins_obs,
-        "inserted_snapshots": ins_snap,
-    }
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(
-            f"sync-news (rss): feeds={ok}/{attempted}, dedup={dedup}, "
-            f"inserted_articles={ins_art}, inserted_observations={ins_obs}, "
-            f"inserted_snapshots={ins_snap}"
-        )
-    return 0
-
-
-def _run_export_sentiment_eval(
-    *,
-    count: int,
-    out_path: Path,
-    as_json: bool,
-) -> int:
-    from crypto_chatbot.news.eval_dataset import export_unlabeled_headlines_csv
-    from crypto_chatbot.news.ingestor import PublicRssNewsClient
-    from crypto_chatbot.news.pipeline import deduplicate_articles
-
-    async def _fetch() -> int:
-        client = PublicRssNewsClient()
-        try:
-            raw_items, _ok = await client.fetch_all()
-            dedup_articles, _dropped = deduplicate_articles(raw_items)
-            return export_unlabeled_headlines_csv(
-                dedup_articles,
-                output_path=out_path,
-                count=count,
-            )
-        finally:
-            await client.close()
-
-    try:
-        exported = asyncio.run(_fetch())
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    payload = {
-        "output_path": str(out_path),
-        "exported_rows": exported,
-        "manual_label_prefilled": False,
-    }
-    if as_json:
-        print(json.dumps(payload, indent=2))
-    else:
-        print(f"export-sentiment-eval: wrote {exported} unlabeled rows -> {out_path}")
-    return 0
-
-
-def _run_evaluate_sentiment_csv(
-    *,
-    input_path: Path,
-    as_json: bool,
-) -> int:
-    from crypto_chatbot.news.eval_dataset import evaluate_labeled_headlines_csv
-
-    try:
-        report = evaluate_labeled_headlines_csv(input_path)
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if as_json:
-        print(report.model_dump_json(indent=2))
-    else:
-        print(
-            f"evaluate-sentiment-csv: labeled={report.labeled_rows}/{report.total_rows}, "
-            f"accuracy={report.accuracy:.4f}, matrix={report.confusion_matrix}"
-        )
-    return 0
-
-
 def _run_alerts(
     *,
     action: str,
@@ -2415,7 +1849,7 @@ def _run_alerts(
             screener_config=screener_cfg,
             universe=symbols,
         )
-        freeze_hint = "scalp_v1" if screener_cfg.is_scalp_mode else "v3"
+        freeze_hint = "v3"
         frozen_target = frozen_params_path or Path("frozen_params.json")
         if frozen_target.is_file():
             try:
@@ -2497,7 +1931,6 @@ def _run_alerts(
             gate_direct_candles=_resolve_gate_direct_candles_from_env(),
         )
         bybit_provider = BybitDerivativesProvider() if "binance" in chain else None
-        dxy_provider = DxyMarketDataProvider()
         risk_tiers_client = GateRiskTiersClient() if "gate" in chain else None
         sender = (
             TelegramOutboxSender(bot_token=bot_token)
@@ -2511,18 +1944,13 @@ def _run_alerts(
                 derivatives_provider=deriv_provider,
                 bybit_provider=bybit_provider,
                 setup_repository=setup_repo,
-                dxy_provider=dxy_provider,
                 risk_tiers_client=risk_tiers_client,
                 resample_from=_resolve_resample_from_env(),
             )
-            from crypto_chatbot.storage.repositories import PostgresScalpDecisionRepository
-
-            decision_repo = PostgresScalpDecisionRepository(engine)
             return await run_alert_cycle(
                 analysis_service=service,
                 alert_repo=alert_repo,
                 setup_repo=setup_repo,
-                decision_repo=decision_repo,
                 sender=sender,
                 screener_config=screener_cfg,
                 symbols=symbols,
@@ -2534,7 +1962,6 @@ def _run_alerts(
                 await sender.close()
             await provider.close()
             await deriv_provider.close()
-            await dxy_provider.close()
             if risk_tiers_client is not None:
                 await risk_tiers_client.close()
             if bybit_provider is not None:
@@ -2566,165 +1993,6 @@ def _run_alerts(
                         f"sent={r.sent_alerts}, held={r.held_digest_alerts}, "
                         f"errors={len(r.failed_symbols)}"
                     )
-    return 0
-
-
-def _run_debug_sentiment(
-    *,
-    symbol_raw: str | None = None,
-    as_of_raw: str | None = None,
-    database_url: str | None = None,
-    as_json: bool = False,
-) -> int:
-    """Inspect min/max timestamps, symbol keys, and future-dated counts in sentiment tables."""
-    from sqlalchemy import text as sa_text
-
-    resolved_url = _resolve_optional_database_url(database_url)
-    if not resolved_url:
-        print("Error: DATABASE_URL is required for debug-sentiment.", file=sys.stderr)
-        return 1
-
-    if as_of_raw:
-        as_of_dt = datetime.fromisoformat(as_of_raw.replace("Z", "+00:00"))
-        if as_of_dt.tzinfo is None:
-            as_of_dt = as_of_dt.replace(tzinfo=UTC)
-        as_of_utc = as_of_dt.astimezone(UTC)
-    else:
-        as_of_utc = datetime.now(UTC)
-
-    def _iso(val: Any) -> str | None:
-        if val is None:
-            return None
-        if isinstance(val, datetime):
-            dt = val.astimezone(UTC) if val.tzinfo is not None else val.replace(tzinfo=UTC)
-            return dt.isoformat()
-        return str(val)
-
-    engine = create_db_engine(resolved_url)
-    report: dict[str, Any] = {
-        "as_of_utc": as_of_utc.isoformat(),
-        "symbol_filter": symbol_raw,
-        "tables": {},
-    }
-    try:
-        with engine.connect() as conn:
-            # 1. fear_greed_observations
-            fg_row = conn.execute(
-                sa_text(
-                    "SELECT COUNT(*), MIN(observed_time), MAX(observed_time), "
-                    "MIN(available_time), MAX(available_time), "
-                    "SUM(CASE WHEN available_time > :as_of THEN 1 ELSE 0 END) "
-                    "FROM fear_greed_observations"
-                ),
-                {"as_of": as_of_utc},
-            ).one()
-            report["tables"]["fear_greed_observations"] = {
-                "rows": int(fg_row[0] or 0),
-                "min_observed_time": _iso(fg_row[1]),
-                "max_observed_time": _iso(fg_row[2]),
-                "min_available_time": _iso(fg_row[3]),
-                "max_available_time": _iso(fg_row[4]),
-                "future_available_rows": int(fg_row[5] or 0),
-            }
-
-            # 2. news_sentiment
-            ns_row = conn.execute(
-                sa_text(
-                    "SELECT COUNT(*), MIN(published_time), MAX(published_time), "
-                    "MIN(available_time), MAX(available_time), "
-                    "MIN(scored_at), MAX(scored_at), "
-                    "SUM(CASE WHEN available_time > :as_of THEN 1 ELSE 0 END) "
-                    "FROM news_sentiment"
-                ),
-                {"as_of": as_of_utc},
-            ).one()
-            ns_syms = [
-                str(r[0])
-                for r in conn.execute(
-                    sa_text(
-                        "SELECT DISTINCT canonical_symbol FROM news_sentiment "
-                        "ORDER BY canonical_symbol LIMIT 20"
-                    )
-                ).all()
-            ]
-            report["tables"]["news_sentiment"] = {
-                "rows": int(ns_row[0] or 0),
-                "min_published_time": _iso(ns_row[1]),
-                "max_published_time": _iso(ns_row[2]),
-                "min_available_time": _iso(ns_row[3]),
-                "max_available_time": _iso(ns_row[4]),
-                "min_scored_at": _iso(ns_row[5]),
-                "max_scored_at": _iso(ns_row[6]),
-                "future_available_rows": int(ns_row[7] or 0),
-                "sample_symbols": ns_syms,
-            }
-
-            # 3. news_vote_snapshots
-            nv_row = conn.execute(
-                sa_text(
-                    "SELECT COUNT(*), MIN(snapshot_time), MAX(snapshot_time), "
-                    "SUM(CASE WHEN snapshot_time > :as_of THEN 1 ELSE 0 END) "
-                    "FROM news_vote_snapshots"
-                ),
-                {"as_of": as_of_utc},
-            ).one()
-            report["tables"]["news_vote_snapshots"] = {
-                "rows": int(nv_row[0] or 0),
-                "min_snapshot_time": _iso(nv_row[1]),
-                "max_snapshot_time": _iso(nv_row[2]),
-                "future_snapshot_rows": int(nv_row[3] or 0),
-            }
-
-            # 4. contract_stats
-            cs_row = conn.execute(
-                sa_text(
-                    "SELECT COUNT(*), MIN(observed_time), MAX(observed_time), "
-                    "MIN(available_time), MAX(available_time), "
-                    "SUM(CASE WHEN available_time > :as_of THEN 1 ELSE 0 END) "
-                    "FROM contract_stats"
-                ),
-                {"as_of": as_of_utc},
-            ).one()
-            cs_venues = [
-                str(r[0])
-                for r in conn.execute(
-                    sa_text("SELECT DISTINCT venue FROM contract_stats ORDER BY venue")
-                ).all()
-            ]
-            cs_syms = [
-                str(r[0])
-                for r in conn.execute(
-                    sa_text(
-                        "SELECT DISTINCT canonical_symbol FROM contract_stats "
-                        "ORDER BY canonical_symbol LIMIT 25"
-                    )
-                ).all()
-            ]
-            report["tables"]["contract_stats"] = {
-                "rows": int(cs_row[0] or 0),
-                "min_observed_time": _iso(cs_row[1]),
-                "max_observed_time": _iso(cs_row[2]),
-                "min_available_time": _iso(cs_row[3]),
-                "max_available_time": _iso(cs_row[4]),
-                "future_available_rows": int(cs_row[5] or 0),
-                "venues": cs_venues,
-                "sample_symbols": cs_syms,
-            }
-    except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        engine.dispose()
-
-    if as_json:
-        print(json.dumps(report, indent=2))
-    else:
-        print(f"Sentiment DB Diagnostics (as_of={report['as_of_utc']})")
-        for tbl, info in report["tables"].items():
-            print(f"- {tbl}: rows={info['rows']}")
-            for k, v in info.items():
-                if k != "rows":
-                    print(f"    {k}: {v}")
     return 0
 
 
@@ -2767,31 +2035,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional PostgreSQL URL override (defaults to DATABASE_URL from .env).",
     )
-    debug_sent_parser = subcommands.add_parser(
-        "debug-sentiment",
-        help="Print min/max timestamps, symbol keys, and future counts for sentiment tables.",
-    )
-    debug_sent_parser.add_argument(
-        "--symbol",
-        default=None,
-        help="Optional symbol label for context.",
-    )
-    debug_sent_parser.add_argument(
-        "--as-of",
-        default=None,
-        help="Optional ISO-8601 UTC cutoff timestamp (defaults to now UTC).",
-    )
-    debug_sent_parser.add_argument(
-        "--database-url",
-        default=None,
-        help="Optional PostgreSQL URL override (defaults to DATABASE_URL from .env).",
-    )
-    debug_sent_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print JSON output.",
-    )
-
     analyze_parser = subcommands.add_parser(
         "analyze",
         help="Run deterministic technical analysis from a fixture or live CCXT data.",
@@ -2909,68 +2152,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     universe_parser.add_argument("--json", action="store_true", help="Print JSON output.")
 
-    scalp_bt_parser = subcommands.add_parser(
-        "scalp-backtest",
-        help="Run event-driven 1m scalp_v1 backtest & generate validation report (SC-10/SC-11).",
-    )
-    scalp_bt_parser.add_argument(
-        "--fixture",
-        type=Path,
-        required=True,
-        help="JSON fixture mapping canonical symbols to closed 1m candles.",
-    )
-    scalp_bt_parser.add_argument(
-        "--report",
-        type=Path,
-        default=Path("docs/research/scalp_v1-backtest.md"),
-        help="Output markdown validation report path.",
-    )
-    scalp_bt_parser.add_argument(
-        "--trial-id",
-        type=str,
-        default="scalp_v1-trial-001",
-        help="Registered trial identifier.",
-    )
-    scalp_bt_parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
-    scalp_bt_parser.add_argument("--json", action="store_true", help="Print validation JSON.")
-
-    export_fx_parser = subcommands.add_parser(
-        "export-scalp-fixture",
-        help="Export 1m perpetual candles from PostgreSQL into a scalp-backtest JSON fixture.",
-    )
-    export_fx_parser.add_argument(
-        "--symbols",
-        default="BTC,ETH,SOL,XRP,DOGE",
-        help="Comma-separated symbols (default: BTC,ETH,SOL,XRP,DOGE).",
-    )
-    export_fx_parser.add_argument(
-        "--from",
-        dest="from_date",
-        required=True,
-        help="Start UTC date inclusive (YYYY-MM-DD).",
-    )
-    export_fx_parser.add_argument(
-        "--to",
-        dest="to_date",
-        required=True,
-        help="End UTC date inclusive (YYYY-MM-DD).",
-    )
-    export_fx_parser.add_argument(
-        "--venue",
-        default="gateio",
-        help="Venue name in market_candles (default: gateio).",
-    )
-    export_fx_parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("data/scalp_1m_fixture.json"),
-        help="Output JSON fixture path (default: data/scalp_1m_fixture.json).",
-    )
-    export_fx_parser.add_argument(
-        "--database-url",
-        default=None,
-        help="Optional PostgreSQL URL override.",
-    )
     ml_parser = subcommands.add_parser(
         "ml-experiment",
         help="Run offline Phase 12 ML validation experiment on recorded candle fixtures.",
@@ -3154,30 +2335,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional HTTPS (or localhost HTTP) webhook URL to POST round log summary.",
     )
 
-    pine_parser = subcommands.add_parser(
-        "pine",
-        help="Generate TradingView Pine Script v6 overlay from deterministic analysis.",
-    )
-    pine_parser.add_argument("symbol", help="Target symbol (e.g. BTC, ETH, SOL).")
-    pine_parser.add_argument(
-        "timeframe",
-        nargs="?",
-        default="4h",
-        help="Primary timeframe (default: 4h).",
-    )
-    pine_parser.add_argument(
-        "--fixture",
-        type=Path,
-        default=None,
-        help="Optional recorded CCXT JSON fixture for offline generation.",
-    )
-    pine_parser.add_argument(
-        "--out",
-        type=Path,
-        default=None,
-        help="Optional output .pine file path (prints to stdout if omitted).",
-    )
-
     scan_parser = subcommands.add_parser(
         "scan",
         help="Scan multiple futures pairs concurrently to surface READY unified MTF setups.",
@@ -3196,61 +2353,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--json",
         action="store_true",
         help="Print raw MarketScanReport JSON instead of Indonesian text report.",
-    )
-
-    screen_parser = subcommands.add_parser(
-        "screen",
-        help="Screen Top Gainers/Losers (>= $5M vol) for 15m Engulfing/Marubozu momentum setups.",
-    )
-    screen_parser.add_argument(
-        "--side",
-        choices=("all", "long", "short"),
-        default="all",
-        help="Filter side: all (gainers + losers), long (gainers), or short (losers).",
-    )
-    screen_parser.add_argument(
-        "--min-vol",
-        type=float,
-        default=DEFAULT_MIN_VOLUME_24H_USD,
-        help="Minimum 24h quote volume in USD (default: 5000000).",
-    )
-    screen_parser.add_argument(
-        "--top",
-        type=int,
-        default=DEFAULT_TOP_PER_SIDE,
-        help="Maximum top movers per side to inspect on 15m (default: 8).",
-    )
-    screen_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print raw MomentumScreenerReport JSON instead of Indonesian text report.",
-    )
-
-    whale_parser = subcommands.add_parser(
-        "whale",
-        help="Track perpetual futures whale positioning (Hyperliquid) & on-chain wallet flows.",
-    )
-    whale_parser.add_argument(
-        "--symbol",
-        type=str,
-        default=None,
-        help="Futures symbol to aggregate whale positioning for (default: BTC).",
-    )
-    whale_parser.add_argument(
-        "--wallet",
-        type=str,
-        default=None,
-        help="Wallet address to inspect (EVM 0x... or Bitcoin bc1.../1.../3...).",
-    )
-    whale_parser.add_argument(
-        "--list",
-        action="store_true",
-        help="List all tracked whale and institutional addresses.",
-    )
-    whale_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Output raw JSON instead of formatted text report.",
     )
 
     freeze_parser = subcommands.add_parser(
@@ -3348,7 +2450,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--types",
         required=True,
         help=(
-            "Comma-separated dataset types (candlesticks_1h, trades, mark_prices, funding_applies)."
+            "Comma-separated dataset types "
+            "(candlesticks_1m, candlesticks_5m, candlesticks_1h, trades, "
+            "mark_prices, funding_applies)."
         ),
     )
     ingest_parser.add_argument(
@@ -3356,6 +2460,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("data/raw/gate"),
         help="Root directory for compressed archive storage (default: data/raw/gate).",
+    )
+    ingest_parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=Path("data/processed/gate"),
+        help="Root directory for monthly Parquet files (default: data/processed/gate).",
+    )
+    ingest_parser.add_argument(
+        "--no-db",
+        action="store_true",
+        help="Skip PostgreSQL loading and write only raw archives + Parquet files.",
     )
     ingest_parser.add_argument(
         "--no-contiguity-check",
@@ -3399,27 +2514,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print JSON output.",
     )
 
-    fng_parser = subcommands.add_parser(
-        "sync-fear-greed",
-        help="Fetch Alternative.me Crypto Fear & Greed daily observations into PostgreSQL.",
-    )
-    fng_parser.add_argument(
-        "--limit",
-        type=int,
-        default=0,
-        help="Days to fetch (0 = full historical backfill since 2018-02-01, default: 0).",
-    )
-    fng_parser.add_argument(
-        "--database-url",
-        default=None,
-        help="Optional PostgreSQL URL override.",
-    )
-    fng_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print JSON output.",
-    )
-
     parity_parser = subcommands.add_parser(
         "resample-parity",
         help="Compare UTC-resampled 1h->4h/1d candles against native Gate candlesticks.",
@@ -3441,65 +2535,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional JSON report output file path.",
     )
     parity_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print JSON output.",
-    )
-
-    sync_news_parser = subcommands.add_parser(
-        "sync-news",
-        help="Ingest verified public crypto RSS news feeds and append vote snapshots.",
-    )
-    sync_news_parser.add_argument(
-        "--source",
-        default="rss",
-        choices=("rss", "cryptopanic"),
-        help="News source (default: rss).",
-    )
-    sync_news_parser.add_argument(
-        "--database-url",
-        default=None,
-        help="Optional PostgreSQL URL override.",
-    )
-    sync_news_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print JSON output.",
-    )
-
-    export_eval_parser = subcommands.add_parser(
-        "export-sentiment-eval",
-        help="Export recent unlabeled headlines CSV for manual bullish/bearish/neutral labeling.",
-    )
-    export_eval_parser.add_argument(
-        "--count",
-        type=int,
-        default=300,
-        help="Maximum headlines to export (default: 300).",
-    )
-    export_eval_parser.add_argument(
-        "--out",
-        type=Path,
-        default=Path("tests/fixtures/sentiment_eval_unlabeled.csv"),
-        help="Output CSV path (default: tests/fixtures/sentiment_eval_unlabeled.csv).",
-    )
-    export_eval_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print JSON output.",
-    )
-
-    eval_csv_parser = subcommands.add_parser(
-        "evaluate-sentiment-csv",
-        help="Score manually labeled headlines CSV and print lexicon accuracy/confusion matrix.",
-    )
-    eval_csv_parser.add_argument(
-        "--input",
-        type=Path,
-        default=Path("tests/fixtures/sentiment_eval_unlabeled.csv"),
-        help="Input labeled CSV path.",
-    )
-    eval_csv_parser.add_argument(
         "--json",
         action="store_true",
         help="Print JSON output.",
@@ -3591,31 +2626,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             log_jsonl=args.log_jsonl,
             webhook_url=args.webhook_url,
         )
-    if args.command == "pine":
-        return _run_pine(
-            symbol_raw=args.symbol,
-            timeframe_raw=args.timeframe,
-            fixture_path=args.fixture,
-            out_path=args.out,
-        )
     if args.command == "scan":
         return _run_scan(
             symbols_raw=args.symbols,
             timeframe_raw=args.timeframe,
-            as_json=args.json,
-        )
-    if args.command == "screen":
-        return _run_screen(
-            side=args.side,
-            min_vol=args.min_vol,
-            top_per_side=args.top,
-            as_json=args.json,
-        )
-    if args.command == "whale":
-        return _run_whale(
-            symbol=args.symbol,
-            wallet=args.wallet,
-            list_wallets=args.list,
             as_json=args.json,
         )
     if args.command == "setup-stats":
@@ -3638,115 +2652,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_purge_expired()
     if args.command == "settle-setups":
         return _run_settle_setups(max_bars=args.max_bars, strategy=args.strategy)
-    if args.command == "universe":
-        from crypto_chatbot.scalp.config import DEFAULT_SCALP_UNIVERSE
-        from crypto_chatbot.scalp.universe import ScalpUniverseCandidate, refresh_scalp_universe
-
-        if args.fixture is not None:
-            raw_list = json.loads(args.fixture.read_text(encoding="utf-8"))
-            cands = [ScalpUniverseCandidate.model_validate(item) for item in raw_list]
-        else:
-            cands = [
-                ScalpUniverseCandidate(
-                    canonical_symbol=sym,
-                    base_asset=sym.split("/", 1)[0],
-                    quote_volume_24h_usd=500_000_000.0,
-                    median_spread_7d_bps=0.5,
-                    median_bid_depth_10bps_usd=500_000.0,
-                    median_ask_depth_10bps_usd=500_000.0,
-                    listing_age_days=365,
-                )
-                for sym in DEFAULT_SCALP_UNIVERSE
-            ]
-        res = refresh_scalp_universe(cands, output_path=args.output)
-        if args.json:
-            print(res.model_dump_json(indent=2))
-        else:
-            print(
-                f"universe refresh ({res.strategy}, {res.snapshot_week_utc}): "
-                f"{len(res.eligible_symbols)} eligible -> {res.output_path}"
-            )
-        return 0
-    if args.command == "scalp-backtest":
-        from crypto_chatbot.scalp.backtest import (
-            compute_scalp_validation_report,
-            run_scalp_backtest_1m,
-            write_scalp_validation_report,
-        )
-        from crypto_chatbot.scalp.config import ScalpConfig
-        from crypto_chatbot.scalp.freeze import compute_scalp_params_bundle
-        from crypto_chatbot.schemas.market import MarketCandle
-
-        raw_map = json.loads(args.fixture.read_text(encoding="utf-8"))
-        candles_by_sym = {
-            sym: [MarketCandle.model_validate(c) for c in rows] for sym, rows in raw_map.items()
-        }
-        scalp_cfg = ScalpConfig()
-        params_sha, _ = compute_scalp_params_bundle(
-            scalp_config=scalp_cfg,
-            universe=sorted(candles_by_sym.keys()),
-        )
-        bt = run_scalp_backtest_1m(candles_by_sym, config=scalp_cfg, seed=args.seed)
-        report = compute_scalp_validation_report(
-            base_result=bt,
-            candles_1m_by_symbol=candles_by_sym,
-            trial_id=args.trial_id,
-            params_sha256=params_sha,
-            config=scalp_cfg,
-            seed=args.seed,
-        )
-        write_scalp_validation_report(report, output_path=args.report)
-        if args.json:
-            print(report.model_dump_json(indent=2))
-        else:
-            print(
-                f"scalp-backtest trial={report.trial_id} filled={report.overall.filled_trades} "
-                f"net_E[R]={report.overall.expectancy_net_r:+.3f}R "
-                f"shadow_gate={report.passes_shadow_gate} -> {args.report}"
-            )
-        return 0
-    if args.command == "export-scalp-fixture":
-        from crypto_chatbot.market_data.symbols import resolve_default_perp_symbol
-
-        resolved_url = args.database_url or os.environ.get("DATABASE_URL")
-        if not resolved_url:
-            try:
-                resolved_url = load_settings().database_url.get_secret_value()
-            except Exception:
-                resolved_url = None
-        if not resolved_url:
-            print("Error: DATABASE_URL is required for export-scalp-fixture.", file=sys.stderr)
-            return 1
-
-        start_dt = datetime.fromisoformat(args.from_date).replace(tzinfo=UTC)
-        end_dt = datetime.fromisoformat(args.to_date).replace(
-            hour=23, minute=59, second=59, tzinfo=UTC
-        )
-        raw_syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
-        engine = create_db_engine(resolved_url)
-        payload: dict[str, list[dict[str, Any]]] = {}
-        try:
-            init_db(engine)
-            market_repo = PostgresMarketRepository(engine)
-            for sym in raw_syms:
-                canon = resolve_default_perp_symbol(sym).canonical_symbol
-                bars = market_repo.load_candles(
-                    venue=args.venue,
-                    canonical_symbol=canon,
-                    market_type=MarketType.PERPETUAL,
-                    timeframe=Timeframe.M1,
-                    start_open_time=start_dt,
-                    end_open_time=end_dt,
-                )
-                payload[canon] = [b.model_dump(mode="json") for b in bars]
-        finally:
-            engine.dispose()
-
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(payload), encoding="utf-8")
-        counts = ", ".join(f"{k}={len(v)}" for k, v in payload.items())
-        print(f"export-scalp-fixture -> {args.output} ({counts})")
-        return 0
     if args.command == "ml-experiment":
         return _run_ml_experiment(
             symbol_raw=args.symbol,
@@ -3801,6 +2706,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             to_ym=args.to_month,
             types_raw=args.types,
             data_dir=args.data_dir,
+            processed_dir=args.processed_dir,
+            no_db=args.no_db,
             validate_contiguity=not args.no_contiguity_check,
             as_json=args.json,
             database_url=args.database_url,
@@ -3812,34 +2719,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             as_json=args.json,
             database_url=args.database_url,
         )
-    if args.command == "sync-fear-greed":
-        return _run_sync_fear_greed(
-            limit=args.limit,
-            as_json=args.json,
-            database_url=args.database_url,
-        )
     if args.command == "resample-parity":
         return _run_resample_parity(
             symbol_raw=args.symbol,
             bars=args.bars,
             out_path=args.out,
-            as_json=args.json,
-        )
-    if args.command == "sync-news":
-        return _run_sync_news(
-            source=args.source,
-            as_json=args.json,
-            database_url=args.database_url,
-        )
-    if args.command == "export-sentiment-eval":
-        return _run_export_sentiment_eval(
-            count=args.count,
-            out_path=args.out,
-            as_json=args.json,
-        )
-    if args.command == "evaluate-sentiment-csv":
-        return _run_evaluate_sentiment_csv(
-            input_path=args.input,
             as_json=args.json,
         )
     if args.command == "alerts":
@@ -3856,15 +2740,5 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.command == "init-db":
         return _run_init_db(database_url=args.database_url)
-    if args.command == "debug-sentiment":
-        return _run_debug_sentiment(
-            symbol_raw=args.symbol,
-            as_of_raw=args.as_of,
-            database_url=args.database_url,
-            as_json=args.json,
-        )
-    parser.error(f"unknown command: {args.command}")  # pragma: no cover
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return 2

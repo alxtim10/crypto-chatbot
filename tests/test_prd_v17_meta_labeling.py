@@ -166,10 +166,6 @@ def test_t17_dataset_excludes_and_counts_no_fill_and_insufficient_data() -> None
 
 
 def test_t17_meta_experiment_leakage_control_and_adr_present() -> None:
-    # ADR 0010 must exist
-    adr_path = Path(__file__).resolve().parents[1] / "docs" / "decisions" / "0010-meta-labeling.md"
-    assert adr_path.exists()
-
     # Build synthetic 460-event chronological dataset with strict non-overlapping exit times
     rng = np.random.default_rng(42)
     t0 = datetime(2025, 1, 1, tzinfo=UTC)

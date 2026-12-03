@@ -25,7 +25,6 @@ from crypto_chatbot.analysis.indicators import (
 )
 from crypto_chatbot.analysis.regimes import classify_regime
 from crypto_chatbot.analysis.structure import detect_confirmed_swings
-from crypto_chatbot.news.pipeline import aggregate_sentiment
 from crypto_chatbot.schemas.analysis import (
     MarketStructure,
     StructureEvent,
@@ -38,7 +37,6 @@ from crypto_chatbot.schemas.ml import (
     FeatureRow,
     MlExperimentConfig,
 )
-from crypto_chatbot.schemas.news import SentimentObservation
 
 FEATURE_FAMILIES: dict[FeatureFamily, tuple[str, ...]] = {
     FeatureFamily.TECHNICAL: (
@@ -63,12 +61,6 @@ FEATURE_FAMILIES: dict[FeatureFamily, tuple[str, ...]] = {
         "recent_fb_bull",
         "recent_fb_bear",
     ),
-    FeatureFamily.SENTIMENT: (
-        "sentiment_net_score",
-        "sentiment_mean_conf",
-        "sentiment_article_count_log",
-        "sentiment_missing",
-    ),
     FeatureFamily.ORDERFLOW: (
         "taker_buy_ratio",
         "cvd_ratio_20",
@@ -81,7 +73,6 @@ ALL_FEATURE_NAMES: tuple[str, ...] = (
     *FEATURE_FAMILIES[FeatureFamily.TECHNICAL],
     *FEATURE_FAMILIES[FeatureFamily.STRUCTURE_PIVOT],
     *FEATURE_FAMILIES[FeatureFamily.ORDERFLOW],
-    *FEATURE_FAMILIES[FeatureFamily.SENTIMENT],
 )
 
 
@@ -109,7 +100,6 @@ def _compute_causal_feature_rows(
     candles: Sequence[MarketCandle],
     *,
     config: MlExperimentConfig,
-    sentiment_observations: Sequence[SentimentObservation] | None = None,
     use_available_time: bool = False,
     include_target_horizon: bool = True,
 ) -> list[FeatureRow]:
@@ -243,25 +233,7 @@ def _compute_causal_feature_rows(
             else 0.0
         )
 
-        sent_score: float | None = None
-        sent_conf: float | None = None
-        sent_count_log: float | None = None
-        sentiment_missing = 1.0
         row_avail: datetime = bar_time
-        if sentiment_observations:
-            sent = aggregate_sentiment(
-                sentiment_observations,
-                canonical_symbol=config.canonical_symbol,
-                as_of=bar_time,
-                window_hours=config.horizon_hours,
-            )
-            if sent is not None and sent.article_count > 0:
-                sent_score = sent.net_sentiment_score
-                sent_conf = sent.mean_confidence
-                sent_count_log = math.log1p(float(sent.article_count))
-                sentiment_missing = 0.0
-                if sent.latest_available_time is not None:
-                    row_avail = max(row_avail, sent.latest_available_time)
 
         feat_dict: dict[str, float | None] = {
             "ret_1": float(ret_1_s[idx]),
@@ -282,10 +254,6 @@ def _compute_causal_feature_rows(
             "structure_bearish": 1.0 if struct is MarketStructure.BEARISH else 0.0,
             "recent_fb_bull": recent_fb_bull,
             "recent_fb_bear": recent_fb_bear,
-            "sentiment_net_score": sent_score,
-            "sentiment_mean_conf": sent_conf,
-            "sentiment_article_count_log": sent_count_log,
-            "sentiment_missing": sentiment_missing,
         }
 
         # Order flow features (no silent constant fills; missing flag + None for in-fold median)
@@ -349,14 +317,12 @@ def build_point_in_time_dataset(
     candles: Sequence[MarketCandle],
     *,
     config: MlExperimentConfig,
-    sentiment_observations: Sequence[SentimentObservation] | None = None,
     use_available_time: bool = False,
 ) -> tuple[tuple[FeatureRow, ...], str]:
     """Build strictly causal feature/target rows with deterministic dataset SHA-256."""
     rows = _compute_causal_feature_rows(
         candles,
         config=config,
-        sentiment_observations=sentiment_observations,
         use_available_time=use_available_time,
         include_target_horizon=True,
     )
@@ -412,14 +378,12 @@ def extract_latest_production_features(
     candles: Sequence[MarketCandle],
     *,
     config: MlExperimentConfig,
-    sentiment_observations: Sequence[SentimentObservation] | None = None,
     use_available_time: bool = False,
 ) -> FeatureRow:
     """Extract the latest causal feature row using the exact training feature pipeline."""
     rows = _compute_causal_feature_rows(
         candles,
         config=config,
-        sentiment_observations=sentiment_observations,
         use_available_time=use_available_time,
         include_target_horizon=False,
     )

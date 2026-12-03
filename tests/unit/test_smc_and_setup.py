@@ -11,18 +11,14 @@ from crypto_chatbot.analysis.setup import build_trade_setup, evaluate_setup_agai
 from crypto_chatbot.analysis.smc import analyze_smc
 from crypto_chatbot.analysis.structure import StructureAnalysis
 from crypto_chatbot.bot.templates import (
-    format_fact_value,
     render_compact_snapshot,
     render_deterministic_snapshot,
 )
-from crypto_chatbot.llm.guard import validate_narration
-from crypto_chatbot.llm.render import render_analysis_response
 from crypto_chatbot.market_data.quality import normalize_ohlcv_rows
 from crypto_chatbot.market_data.symbols import resolve_mvp_spot_symbol
 from crypto_chatbot.schemas.analysis import (
     DealingZone,
     DerivativesMetrics,
-    Fact,
     MarketStructure,
     Regime,
     SetupBias,
@@ -32,7 +28,6 @@ from crypto_chatbot.schemas.analysis import (
     StructureEventType,
     TechnicalMetrics,
 )
-from crypto_chatbot.schemas.llm import AnalysisResponse, LlmAnalysisNarration, NarrationStatus
 from crypto_chatbot.schemas.market import MarketCandle, MarketType, Timeframe
 from crypto_chatbot.schemas.ml import CostAssumptions
 from crypto_chatbot.storage.repositories import TradeSetupRecord
@@ -403,207 +398,6 @@ def test_compact_rendering_and_tp_allowlist_in_guard() -> None:
     compact_html = render_compact_snapshot(hostile_snap, html_mode=True)
     assert "<script>" not in compact_html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in compact_html
-
-    # Guard allows TP 1 / TP 2 / TP 3 when snapshot has trade_setup_tp_levels, rejects TP 4
-    valid_narration = LlmAnalysisNarration(
-        summary="Harga {F1} bergerak mengikuti konteks struktur pada timeframe 4h.",
-        supporting_factors=("Momentum relatif terjaga di atas {F6}.",),
-        contradicting_factors=("Tetap perhatikan validasi level {F29}.",),
-        bullish_scenario=(
-            "Jika bertahan, skenario dapat menguji TP 1 maupun TP 2 sesuai batas fakta."
-        ),
-        bearish_scenario="Jika melemah, ketidakpastian meningkat di bawah {F29}.",
-        limitations=("Hanya data spot Binance; bukan saran transaksi.",),
-        fact_ids=("F1", "F6", "F29"),
-    )
-    assert validate_narration(valid_narration, snap).is_valid is True
-
-    bad_tp4 = valid_narration.model_copy(
-        update={"bullish_scenario": "Lanjut terus menuju TP 4 setelah {F1}."}
-    )
-    bad_res = validate_narration(bad_tp4, snap)
-    assert bad_res.is_valid is False
-    assert "raw_digit_detected" in bad_res.reasons
-
-    resp = AnalysisResponse(
-        snapshot=snap,
-        narration_status=NarrationStatus.GENERATED,
-        narration=valid_narration,
-    )
-    compact_with_llm = render_analysis_response(resp, html_mode=False, compact=True)
-    assert "Penjelasan Narasi (Tervalidasi)" in compact_with_llm
-    assert "• Bull:" in compact_with_llm
-    assert "• Bear/Risiko:" in compact_with_llm
-
-
-def test_top_down_15m_refinement_and_direct_15m_htf_filter() -> None:
-    ltf_specs: list[tuple[float, float, float, float]] = [
-        (64_200.0 + i * 8.0, 64_230.0 + i * 8.0, 64_175.0 + i * 8.0, 64_205.0 + i * 8.0)
-        for i in range(53)
-    ]
-    ltf_specs.extend(
-        [
-            (64_640.0, 64_700.0, 64_620.0, 64_650.0),  # 53
-            (64_650.0, 64_680.0, 64_580.0, 64_600.0),  # 54
-            (64_600.0, 64_620.0, 64_550.0, 64_570.0),  # 55
-            (64_570.0, 64_610.0, 64_500.0, 64_590.0),  # 56 confirmed 15m swing low
-            (64_590.0, 64_660.0, 64_560.0, 64_640.0),  # 57
-            (64_640.0, 64_700.0, 64_610.0, 64_680.0),  # 58
-            (64_680.0, 64_740.0, 64_650.0, 64_720.0),  # 59
-            (64_720.0, 64_760.0, 64_690.0, 64_740.0),  # 60
-            (64_740.0, 64_765.0, 64_695.0, 64_735.0),  # 61
-            (64_735.0, 64_760.0, 64_700.0, 64_730.0),  # 62
-            (64_730.0, 64_755.0, 64_695.0, 64_735.0),  # 63
-            (64_735.0, 64_755.0, 64_695.0, 64_735.0),  # 64
-            (64_735.0, 64_750.0, 64_700.0, 64_740.0),  # 65 first.high = 64_750
-            (64_740.0, 64_950.0, 64_740.0, 64_930.0),  # 66
-            (64_930.0, 65_050.0, 64_850.0, 65_020.0),  # 67 bullish FVG 64_750..64_850
-            (65_020.0, 65_040.0, 64_880.0, 64_990.0),  # 68
-            (64_990.0, 65_030.0, 64_900.0, 65_000.0),  # 69
-        ]
-    )
-    ltf_candles = [
-        _candle(i, open_p=o, high_p=h, low_p=low, close_p=c, timeframe=Timeframe.M15)
-        for i, (o, h, low, c) in enumerate(ltf_specs)
-    ]
-    as_of = ltf_candles[-1].close_time
-
-    def _pivot(ev_type: StructureEventType, level: float) -> StructureEvent:
-        return StructureEvent(
-            event_type=ev_type,
-            event_time=as_of - timedelta(hours=12),
-            confirmation_time=as_of - timedelta(hours=4),
-            level=level,
-        )
-
-    bull_structure = StructureAnalysis(
-        pivots=(),
-        market_structure=MarketStructure.BULLISH,
-        last_swing_highs=(_pivot(StructureEventType.SWING_HIGH, 67_000.0),),
-        last_swing_lows=(_pivot(StructureEventType.SWING_LOW, 64_100.0),),
-    )
-    bull_metrics = TechnicalMetrics(
-        last_close=65_000.0,
-        ema_20=64_600.0,
-        ema_50=63_800.0,
-        atr_14=500.0,
-        adx_14=32.0,
-    )
-    bull_smc = SmcSummary(
-        dealing_range_high=67_000.0,
-        dealing_range_low=62_000.0,
-        equilibrium=64_500.0,
-        dealing_zone=DealingZone.PREMIUM,
-    )
-
-    refined = build_trade_setup(
-        metrics=bull_metrics,
-        regime=Regime.TRENDING_UP,
-        structure=bull_structure,
-        smc=bull_smc,
-        primary_timeframe=Timeframe.H4,
-        ltf_candles=ltf_candles,
-        as_of=as_of,
-        cost_assumptions=CostAssumptions(execution_style="maker"),
-    )
-    assert refined.status is SetupStatus.READY
-    assert refined.entry_timeframe is Timeframe.M15
-    assert refined.entry_source is not None
-    assert "Refinement 15m" in refined.entry_source
-    assert refined.entry_low == pytest.approx(64_750.0)
-    assert refined.entry_high == pytest.approx(64_850.0)
-    assert refined.stop_loss is not None
-    assert refined.stop_loss > 63_850.0
-    assert refined.entry_mid is not None
-    assert (refined.entry_mid - refined.stop_loss) >= 0.35 * 500.0
-    assert refined.ltf_confirmation is not None
-    assert refined.htf_support == pytest.approx(62_000.0)
-    assert refined.htf_resistance == pytest.approx(67_000.0)
-    assert refined.ltf_support is not None
-    assert refined.ltf_resistance is not None
-
-    # Direct 15m counter-trend against HTF downtrend without sweep+CHoCH -> WAIT
-    bear_4h = [
-        _candle(
-            i - 70,
-            open_p=70_000.0 - i * 80.0 + 20.0,
-            high_p=70_000.0 - i * 80.0 + 50.0,
-            low_p=70_000.0 - i * 80.0 - 30.0,
-            close_p=70_000.0 - i * 80.0,
-            timeframe=Timeframe.H4,
-        )
-        for i in range(65)
-    ]
-    # Shift anchor so bear_4h ends before or at as_of
-    step_4h = Timeframe.H4.duration
-    bear_4h_aligned = [
-        c.model_copy(
-            update={
-                "open_time": as_of - (65 - idx) * step_4h,
-                "close_time": as_of - (64 - idx) * step_4h,
-                "received_time": as_of - (64 - idx) * step_4h + timedelta(seconds=1),
-                "available_time": as_of - (64 - idx) * step_4h + timedelta(seconds=1),
-            }
-        )
-        for idx, c in enumerate(bear_4h)
-    ]
-    m15_counter = build_trade_setup(
-        metrics=bull_metrics,
-        regime=Regime.TRENDING_UP,
-        structure=bull_structure,
-        smc=SmcSummary(),
-        primary_timeframe=Timeframe.M15,
-        htf_candles_by_tf={Timeframe.H4: bear_4h_aligned},
-        as_of=as_of,
-    )
-    assert m15_counter.status is SetupStatus.WAIT
-    assert m15_counter.wait_reason is not None
-    assert "HTF (4h)" in m15_counter.wait_reason
-
-
-def test_altcoin_subcent_formatting_and_15m_guard_allowlist() -> None:
-    subcent_fact = Fact(
-        fact_id="F1",
-        label="Harga penutupan terakhir",
-        value=0.1234,
-        unit="USDT",
-        display_format="price",
-        source="binance:DOGE/USDT:15m",
-        as_of=ANCHOR,
-    )
-    assert format_fact_value(subcent_fact) == "0,1234 USDT"
-
-    micro_fact = subcent_fact.model_copy(
-        update={"value": 0.00001234, "source": "binance:1000PEPE/USDT:15m"}
-    )
-    assert format_fact_value(micro_fact) == "0,00001234 USDT"
-
-    data = json.loads(FIXTURE_1000.read_text(encoding="utf-8"))
-    raw = data["raw_ohlcv"]
-    last_open = datetime.fromtimestamp(float(raw[-1][0]) / 1000.0, tz=UTC)
-    received = last_open + Timeframe.M15.duration + timedelta(seconds=1)
-    step_ms = int(Timeframe.M15.duration.total_seconds() * 1000)
-    end_ms = int((received - timedelta(seconds=1)).timestamp() * 1000)
-    start_ms = end_ms - len(raw) * step_ms
-    aligned = [
-        [start_ms + i * step_ms, r[1] * 1e-6, r[2] * 1e-6, r[3] * 1e-6, r[4] * 1e-6, r[5]]
-        for i, r in enumerate(raw)
-    ]
-    batch = normalize_ohlcv_rows(
-        aligned,
-        symbol=resolve_mvp_spot_symbol("1000PEPE"),
-        timeframe=Timeframe.M15,
-        received_time=received,
-        now=received,
-    )
-    snap = build_analysis_snapshot(batch)
-    narration = LlmAnalysisNarration(
-        summary="1000PEPE/USDT pada timeframe 15m ditutup di {F1}.",
-        bullish_scenario="Bertahan di atas {F1} menjaga momentum.",
-        bearish_scenario="Penurunan dari {F1} meningkatkan ketidakpastian.",
-        fact_ids=("F1",),
-    )
-    assert validate_narration(narration, snap).is_valid is True
 
 
 def test_trade_setup_exhaustion_filters_and_counter_sweep_guard() -> None:

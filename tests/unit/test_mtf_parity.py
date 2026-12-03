@@ -416,6 +416,7 @@ async def test_mtf_parity_across_standalone_analyze_15m_alerts_and_scanner() -> 
 
     alert_repo = _ParityAlertRepo()
     mtf_cfg = ScreenerConfig(
+        strategy="swing_mtf",
         mtf_timeframes=MtfTimeframesConfig(
             bias=(Timeframe.H4, Timeframe.H1),
             setup=Timeframe.M15,
