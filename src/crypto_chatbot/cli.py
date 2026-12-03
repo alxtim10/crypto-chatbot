@@ -2022,6 +2022,64 @@ def _run_init_db(*, database_url: str | None = None) -> int:
     return 0
 
 
+def _run_record_gate_ws(
+    *,
+    contracts_raw: str | None,
+    top_n: int,
+    out_dir: Path,
+    obu_level: int,
+    flush_interval_sec: float,
+    deadman_timeout_sec: float,
+    enable_contract_stats: bool,
+    chat_id: int | None,
+) -> int:
+    """Run the 24/7 Gate USDT-M WebSocket & contract_stats Parquet recorder (N-01)."""
+    from crypto_chatbot.market_data.gate_ws import GateWsRecorder, fetch_top_gate_contracts
+
+    telegram_token = None
+    target_chat_id = chat_id
+    try:
+        settings = load_settings()
+        telegram_token = settings.telegram_bot_token
+        if target_chat_id is None and settings.allowed_telegram_user_ids:
+            target_chat_id = settings.allowed_telegram_user_ids[0]
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Settings not loaded for recorder alerts: %s", exc)
+
+    async def _run() -> None:
+        if contracts_raw and contracts_raw.strip():
+            contracts = [c.strip() for c in contracts_raw.split(",") if c.strip()]
+        else:
+            contracts = await fetch_top_gate_contracts(top_n=top_n, snapshot_dir=out_dir)
+        if not contracts:
+            raise ValueError("no Gate contracts resolved for WS recorder")
+
+        recorder = GateWsRecorder(
+            contracts=contracts,
+            out_dir=out_dir,
+            obu_level=obu_level,
+            flush_interval_sec=flush_interval_sec,
+            deadman_timeout_sec=deadman_timeout_sec,
+            enable_contract_stats=enable_contract_stats,
+            telegram_bot_token=telegram_token,
+            telegram_chat_id=target_chat_id,
+        )
+        print(
+            f"Starting Gate WS recorder: contracts={len(recorder.contracts)} "
+            f"obu_level={obu_level} out_dir={out_dir}"
+        )
+        await recorder.run_forever()
+
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print(f"Gate WS recorder failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="crypto-chatbot")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -2594,6 +2652,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print JSON output.",
     )
 
+    recorder_parser = subcommands.add_parser(
+        "record-gate-ws",
+        help="Run 24/7 Gate USDT-M WebSocket & contract_stats Parquet recorder (N-01).",
+    )
+    recorder_parser.add_argument(
+        "--contracts",
+        default=None,
+        help="Comma-separated Gate contracts (e.g. BTC_USDT,ETH_USDT). Overrides --top-n.",
+    )
+    recorder_parser.add_argument(
+        "--top-n",
+        type=int,
+        default=15,
+        help="Top-N USDT-M contracts by 24h volume when --contracts is omitted (default: 15).",
+    )
+    recorder_parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("data/raw/gate/ws"),
+        help="Output root directory for daily Parquet part files (default: data/raw/gate/ws).",
+    )
+    recorder_parser.add_argument(
+        "--obu-level",
+        type=int,
+        default=20,
+        help="Gate futures.obu depth level (default: 20).",
+    )
+    recorder_parser.add_argument(
+        "--flush-interval",
+        type=float,
+        default=30.0,
+        help="Seconds between Parquet flushes (default: 30).",
+    )
+    recorder_parser.add_argument(
+        "--deadman-timeout",
+        type=float,
+        default=300.0,
+        help="Seconds of WS silence before firing Telegram dead-man alert (default: 300).",
+    )
+    recorder_parser.add_argument(
+        "--no-contract-stats",
+        action="store_true",
+        help="Disable periodic REST polling of /futures/usdt/contract_stats.",
+    )
+    recorder_parser.add_argument(
+        "--chat-id",
+        type=int,
+        default=None,
+        help="Override Telegram chat_id for dead-man alerts (defaults to first allowlisted user).",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "check-config":
         return _check_config()
@@ -2740,5 +2849,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.command == "init-db":
         return _run_init_db(database_url=args.database_url)
+    if args.command == "record-gate-ws":
+        return _run_record_gate_ws(
+            contracts_raw=args.contracts,
+            top_n=args.top_n,
+            out_dir=args.out_dir,
+            obu_level=args.obu_level,
+            flush_interval_sec=args.flush_interval,
+            deadman_timeout_sec=args.deadman_timeout,
+            enable_contract_stats=not args.no_contract_stats,
+            chat_id=args.chat_id,
+        )
 
     return 2
