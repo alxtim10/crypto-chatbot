@@ -1,33 +1,44 @@
 #!/usr/bin/env bash
-# Generate & install systemd units for crypto-chatbot (scalp_v1 cadence, SCALP-SPEC-v1 §11).
+# Generate & install systemd units for crypto-chatbot v2.0 (alert + 24/7 WS recorder mode).
 # Usage: sudo deploy/gen-systemd.sh
 set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_USER="$(stat -c %U "$APP_DIR")"
 UNIT_DIR=/etc/systemd/system
 
+mkdir -p "$APP_DIR/data/backups" "$APP_DIR/data/raw/gate/ws"
+
 # name | OnCalendar (UTC) | command (in deploy/bin)
-# Scalp v1 cadence (§11):
-#   - alerts run (scalp): *:00/5:20
-#   - settle-setups --strategy scalp_v1: every 1 min
-#   - contract-stats poll: *:01/5:00 (before alerts)
-#   - universe refresh: weekly Monday 00:30
-#   - digest: daily 00:05 (07:05 WIB)
 JOBS=(
-  "alerts|*:00/5:20|cc alerts run"
-  "settle|*:*:00|cc settle-setups --strategy scalp_v1"
-  "cstats|*:01/5:00|cc-universe contract-stats poll --interval 5m --limit 12"
-  "news|*:10/30:00|cc sync-news"
-  "funding|00/8:12:00|cc-universe sync-gate-funding --days 3"
-  "feargreed|*-*-* 00:20:00|cc sync-fear-greed"
-  "universe|Mon *-*-* 00:30:00|cc universe refresh --strategy scalp_v1"
+  "recorder-watchdog|*:00/2:00|cc check-recorder --out-dir data/raw/gate/ws --max-stale-sec 300 --notify-telegram"
+  "alerts|00/4:00:30|cc alerts run"
   "digest|*-*-* 00:05:00|cc alerts digest"
-  "backup|*-*-* 18:30:00|cc backup-db"
+  "gate-snapshot|*-*-* 00:10:00|cc gate-snapshot"
+  "backup|*-*-* 18:30:00|cc backup-db data/backups/latest.dump"
 )
+
+cat > "$UNIT_DIR/cc-recorder.service" <<EOF
+[Unit]
+Description=crypto-chatbot 24/7 Gate USDT-M WebSocket & contract_stats recorder (R-01)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=$APP_USER
+WorkingDirectory=$APP_DIR
+EnvironmentFile=$APP_DIR/.env
+ExecStart=$APP_DIR/deploy/bin/cc record-gate-ws --top-n 15 --obu-level 20 --flush-interval 30 --deadman-timeout 300 --out-dir data/raw/gate/ws
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
 
 cat > "$UNIT_DIR/cc-bot.service" <<EOF
 [Unit]
-Description=crypto-chatbot telegram bot
+Description=crypto-chatbot telegram bot (v2.0 alert + query mode)
 After=network-online.target postgresql.service
 Wants=network-online.target
 
@@ -38,6 +49,7 @@ EnvironmentFile=$APP_DIR/.env
 ExecStart=$APP_DIR/deploy/bin/cc run-bot
 Restart=always
 RestartSec=5
+StartLimitIntervalSec=0
 
 [Install]
 WantedBy=multi-user.target
@@ -75,6 +87,7 @@ EOF
 done
 
 systemctl daemon-reload
-systemctl enable --now cc-bot.service
+systemctl enable --now cc-recorder.service cc-bot.service
 for job in "${JOBS[@]}"; do systemctl enable --now "cc-${job%%|*}.timer"; done
+systemctl list-units 'cc-*.service' --no-pager
 systemctl list-timers 'cc-*' --no-pager

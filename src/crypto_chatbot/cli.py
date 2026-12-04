@@ -2137,6 +2137,50 @@ def _run_record_gate_ws(
     return 0
 
 
+def _run_check_recorder(
+    *,
+    out_dir: Path,
+    max_stale_sec: float,
+    notify_telegram: bool,
+    chat_id: int | None,
+    as_json: bool,
+) -> int:
+    """Check Gate WS recorder freshness and optionally alert Telegram when stale > threshold."""
+    from dataclasses import asdict
+
+    from crypto_chatbot.market_data.gate_ws import (
+        check_recorder_freshness,
+        send_telegram_alert,
+    )
+
+    status = check_recorder_freshness(out_dir=out_dir, max_stale_sec=max_stale_sec)
+    if not status.healthy and notify_telegram:
+        try:
+            settings = load_settings()
+            target_chat = chat_id or (
+                settings.allowed_telegram_user_ids[0]
+                if settings.allowed_telegram_user_ids
+                else None
+            )
+            if settings.telegram_bot_token is not None and target_chat is not None:
+                msg = (
+                    f"[ALERT] Gate WS recorder unhealthy on host: {status.reason} "
+                    f"(out_dir={out_dir}, day0={status.valid_day0_utc or 'none'})"
+                )
+                asyncio.run(send_telegram_alert(settings.telegram_bot_token, target_chat, msg))
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Telegram watchdog alert failed: %s", exc)
+
+    if as_json:
+        print(json.dumps(asdict(status), indent=2))
+    else:
+        print(
+            f"check-recorder: healthy={status.healthy} stale_sec={status.stale_seconds} "
+            f"day0={status.valid_day0_utc} reason={status.reason}"
+        )
+    return 0 if status.healthy else 1
+
+
 def _run_gate_snapshot(
     *,
     root_dir: Path,
@@ -2288,6 +2332,85 @@ def _run_benchmark_v3_gate(
             f"dev_trades={report.dev_trades_count} holdout_trades={report.holdout_trades_count} "
             f"dev_exp_1x={report.dev_expectancy_1x:+.4f}R dsr={report.dsr_value:.4f} "
             f"(trial={trial_row.trial_id})"
+        )
+    return 0
+
+
+def _run_diagnose_v3_gate(
+    *,
+    universe_path: Path,
+    processed_dir: Path,
+    costs_config_path: Path,
+    frozen_params_path: Path,
+    trials_file: Path,
+    out_path: Path | None,
+    workers: int,
+    seed: int,
+    sync_db: bool,
+    as_json: bool,
+) -> int:
+    """Run read-only diagnostic breakdown for `v3-gate` and register trials."""
+    from crypto_chatbot.alerts.config import load_universe
+    from crypto_chatbot.analysis.costs import load_gate_cost_config
+    from crypto_chatbot.analysis.forward_proof import load_frozen_params
+    from crypto_chatbot.analysis.v3_diagnosis import (
+        render_v3_diagnosis_markdown,
+        run_v3_gate_diagnosis,
+    )
+    from crypto_chatbot.ml.trials import JsonlTrialRegistry
+
+    if not frozen_params_path.is_file():
+        print(
+            f"Error: {frozen_params_path} not found. Run `crypto-chatbot freeze-params v3` first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    frozen = load_frozen_params(frozen_params_path)
+    symbols = load_universe(universe_path)
+    gate_costs = load_gate_cost_config(costs_config_path)
+
+    report, diag_trials = run_v3_gate_diagnosis(
+        universe=symbols,
+        processed_dir=processed_dir,
+        gate_costs=gate_costs,
+        frozen_params_sha256=frozen.params_sha256,
+        workers=max(1, workers),
+        seed=seed,
+    )
+    trials_reg = JsonlTrialRegistry(trials_file)
+    for row in diag_trials:
+        trials_reg.record_trial(row)
+
+    if sync_db:
+        try:
+            settings = load_settings()
+            engine = create_db_engine(settings.database_url.get_secret_value())
+            try:
+                pg_reg = PostgresTrialRegistry(engine)
+                for row in diag_trials:
+                    pg_reg.record_trial(row)
+            finally:
+                engine.dispose()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Postgres trial sync skipped: %s", exc)
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        md = render_v3_diagnosis_markdown(
+            report,
+            registered_trial_ids=[t.trial_id for t in diag_trials],
+        )
+        out_path.write_text(md, encoding="utf-8")
+
+    if as_json:
+        print(report.model_dump_json(indent=2))
+    else:
+        print(
+            f"diagnose-v3-gate: verdict={report.verdict} "
+            f"acc_1m_net={report.full_accepted_1m_only.net_exp_1x_r:+.4f}R "
+            f"acc_assumed_net={report.full_accepted_intrabar_assumed.net_exp_1x_r:+.4f}R "
+            f"trials={','.join(t.trial_id for t in diag_trials)}"
         )
     return 0
 
@@ -2915,6 +3038,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Override Telegram chat_id for dead-man alerts (defaults to first allowlisted user).",
     )
 
+    check_rec_parser = subcommands.add_parser(
+        "check-recorder",
+        help="Verify Gate WS recorder Parquet freshness and optionally alert Telegram if stale.",
+    )
+    check_rec_parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("data/raw/gate/ws"),
+        help="WS recorder Parquet output root directory (default: data/raw/gate/ws).",
+    )
+    check_rec_parser.add_argument(
+        "--max-stale-sec",
+        type=float,
+        default=300.0,
+        help="Maximum allowed age in seconds of newest Parquet file (default: 300).",
+    )
+    check_rec_parser.add_argument(
+        "--notify-telegram",
+        action="store_true",
+        help="Send Telegram alert to allowlisted chat if unhealthy/stale.",
+    )
+    check_rec_parser.add_argument(
+        "--chat-id",
+        type=int,
+        default=None,
+        help="Override Telegram chat_id for watchdog alert.",
+    )
+    check_rec_parser.add_argument("--json", action="store_true", help="Print JSON summary.")
+
     snapshot_parser = subcommands.add_parser(
         "gate-snapshot",
         help="Capture daily point-in-time Gate USDT-M contract snapshot (N-02).",
@@ -3032,6 +3184,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Print JSON report.",
     )
+
+    diag_parser = subcommands.add_parser(
+        "diagnose-v3-gate",
+        help="Run read-only diagnostic breakdown on frozen `v3-gate` benchmark.",
+    )
+    diag_parser.add_argument(
+        "--universe",
+        type=Path,
+        default=Path("config/universe.txt"),
+        help="Path to Gate symbol universe file.",
+    )
+    diag_parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=Path("data/processed/gate"),
+        help="Processed Gate Parquet root directory.",
+    )
+    diag_parser.add_argument(
+        "--costs-config",
+        type=Path,
+        default=Path("config/costs.gate.yaml"),
+        help="Path to Gate cost config YAML.",
+    )
+    diag_parser.add_argument(
+        "--frozen-params",
+        type=Path,
+        default=Path("frozen_params.json"),
+        help="Path to frozen_params.json.",
+    )
+    diag_parser.add_argument(
+        "--trials-file",
+        type=Path,
+        default=Path("docs/research/trials-v2.jsonl"),
+        help="JSONL Trial Registry file.",
+    )
+    diag_parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional Markdown report path (e.g. docs/research/v3-gate-diagnosis.md).",
+    )
+    diag_parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Worker processes (default: 4).",
+    )
+    diag_parser.add_argument("--seed", type=int, default=42, help="PRNG seed (default: 42).")
+    diag_parser.add_argument(
+        "--sync-db",
+        action="store_true",
+        help="Also upsert emitted diagnostic trials into PostgreSQL via DATABASE_URL.",
+    )
+    diag_parser.add_argument("--json", action="store_true", help="Print JSON report.")
 
     args = parser.parse_args(argv)
     if args.command == "check-config":
@@ -3190,6 +3396,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_contract_stats=not args.no_contract_stats,
             chat_id=args.chat_id,
         )
+    if args.command == "check-recorder":
+        return _run_check_recorder(
+            out_dir=args.out_dir,
+            max_stale_sec=args.max_stale_sec,
+            notify_telegram=args.notify_telegram,
+            chat_id=args.chat_id,
+            as_json=args.json,
+        )
     if args.command == "gate-snapshot":
         return _run_gate_snapshot(
             root_dir=args.root_dir,
@@ -3215,6 +3429,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path=args.out,
             workers=args.workers,
             seed=args.seed,
+            as_json=args.json,
+        )
+    if args.command == "diagnose-v3-gate":
+        return _run_diagnose_v3_gate(
+            universe_path=args.universe,
+            processed_dir=args.processed_dir,
+            costs_config_path=args.costs_config,
+            frozen_params_path=args.frozen_params,
+            trials_file=args.trials_file,
+            out_path=args.out,
+            workers=args.workers,
+            seed=args.seed,
+            sync_db=args.sync_db,
             as_json=args.json,
         )
 

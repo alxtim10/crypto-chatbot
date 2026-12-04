@@ -79,6 +79,7 @@ class PortfolioTrade(BaseModel):
     intrabar_assumed: bool = False
     bars_held: int = Field(ge=1)
     sl_dist_pct: float = Field(gt=0.0)
+    entry_source: str | None = None
     flags: tuple[str, ...] = ()
 
 
@@ -294,7 +295,7 @@ def _eval_v3_symbol_segments(
     no_fill_expired = 0
     cfg = config.model_copy(
         update={
-            "use_intrabar_resolver": True,
+            "use_intrabar_resolver": config.use_intrabar_resolver,
             "intrabar_tick_size": tick_size,
             "record_decision_log": False,
         }
@@ -338,6 +339,7 @@ def _eval_v3_symbol_segments(
                     intrabar_assumed=t.intrabar_assumed,
                     bars_held=t.bars_held,
                     sl_dist_pct=round(sl_pct, 4),
+                    entry_source=t.entry_source,
                     flags=t.flags,
                 )
             )

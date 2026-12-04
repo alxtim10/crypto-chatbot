@@ -16,7 +16,7 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 |---|---|---|
 | N-03 | Prune non-edge modules (LLM, sentiment, macro/DXY, OU/Hurst, 15m screener, 1d, V4, NetRR_blend, `scalp_v1`) | Done |
 | N-04 | Consolidate `PROJECT_PLAN.md` v2.0 as single source of truth | Done |
-| N-08 | Reset cleanup: archive `v1.7-final` docs to `docs/archive/v1.7/`, Trial Registry `SR_UNKNOWN` + `docs/research/trials-v2.jsonl`, V3 golden diff (`docs/research/v3-golden-diff.md`, 0/1780 diffs), `FEATURE_VERSION = ml-feat-v1.3.0`, `AGENTS.md` rule, full pytest (338 passed) | Blocked (Docker daemon off — run `docker compose up -d postgres` for Postgres tests & DB trial import) |
+| N-08 | Reset cleanup: archive `v1.7-final` docs to `docs/archive/v1.7/`, Trial Registry `SR_UNKNOWN` + `docs/research/trials-v2.jsonl`, V3 golden diff (`docs/research/v3-golden-diff.md`, 0/1780 diffs), `FEATURE_VERSION = ml-feat-v1.3.0`, `AGENTS.md` rule, full pytest + Postgres integration tests | Done (Postgres 7/7 passed; `docs/research/trials-v2.jsonl` imported into `trials` table) |
 
 ### Wave 1 — Data
 
@@ -44,7 +44,7 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 |---|---|---|
 | N-05 | 1m intrabar resolver (`analysis/intrabar.py`) + 5 mandatory tests (shift, closed-bar, random entry, resolver parity vs legacy, determinism) | Done (`analysis/intrabar.py`, `analysis/backtest.py`, `tests/unit/test_intrabar.py`) |
 | T-22 | Freeze `v3-gate` parameters (`freeze-params v3`) before first Gate benchmark run | Done (`frozen_params.json`, `analysis/costs.py`, `costs_config_sha256` bound) |
-| T-21 + T-12 | Benchmark `v3-gate` + Promotion Gate 1 decision (`backtest -> paper`) | Done (`REJECTED_GATE1` 1/10 criteria — `docs/research/benchmark-v3-gate.md`, `docs/research/trials-v2.jsonl` trial `trl-7fd3afbfb4f443ff`; Wave 5 held per §8.1) |
+| T-21 + T-12 | Benchmark `v3-gate` + Promotion Gate 1 decision (`backtest -> paper`) | Done (`REJECTED_GATE1` 1/10 — `docs/research/benchmark-v3-gate.md`, read-only diagnosis `NO_EDGE` in `docs/research/v3-gate-diagnosis.md`; trials in `docs/research/trials-v2.jsonl` & Postgres; Wave 5 held per §8.1) |
 
 ### Wave 5 — Only if Gate 1 Passes
 
@@ -58,7 +58,7 @@ Task specifications for `T-xx` follow PRD v1.7 §11 in `docs/archive/v1.7/PRD-cr
 
 | ID | Task | Status |
 |---|---|---|
-| R-01 | Intraday flow event study (locked events & 15/60/240m horizons before opening data; family `intraday`) | Not started |
+| R-01 | Intraday flow event study (locked events & 15/60/240m horizons before opening data; family `intraday`) | In progress (framework `research/events.py` + hash-locked `docs/research/r01-preregistration.md` done; awaiting ≥90d VPS WS recording) |
 
 ---
 

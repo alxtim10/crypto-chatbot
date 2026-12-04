@@ -1,6 +1,7 @@
 services:
   postgres:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: crypto_chatbot
       POSTGRES_PASSWORD: crypto_chatbot_dev
@@ -12,3 +13,43 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  recorder:
+    build: .
+    profiles: ["vps"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    command:
+      - record-gate-ws
+      - --top-n
+      - "15"
+      - --obu-level
+      - "20"
+      - --flush-interval
+      - "30"
+      - --deadman-timeout
+      - "300"
+      - --out-dir
+      - data/raw/gate/ws
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "crypto-chatbot", "check-recorder", "--out-dir", "data/raw/gate/ws", "--max-stale-sec", "300"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 120s
+
+  recorder-watchdog:
+    build: .
+    profiles: ["vps"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "while true; do crypto-chatbot check-recorder --out-dir data/raw/gate/ws --max-stale-sec 300 --notify-telegram || true; sleep 120; done"
+    volumes:
+      - ./data:/app/data:ro

@@ -986,3 +986,69 @@ class GateWsRecorder:
 
     def stop(self) -> None:
         self._stop_event.set()
+
+
+@dataclass(frozen=True, slots=True)
+class RecorderFreshnessStatus:
+    """Result of checking local WS recorder Parquet output freshness."""
+
+    healthy: bool
+    stale_seconds: float | None
+    newest_parquet: str | None
+    valid_day0_utc: str | None
+    reason: str
+
+
+def check_recorder_freshness(
+    out_dir: Path = DEFAULT_RECORDER_OUT_DIR,
+    *,
+    max_stale_sec: float = DEFAULT_DEADMAN_TIMEOUT_SEC,
+    now: datetime | None = None,
+) -> RecorderFreshnessStatus:
+    """Verify newest WS Parquet part file under ``out_dir`` is fresher than ``max_stale_sec``."""
+    root = Path(out_dir)
+    if not root.is_dir():
+        return RecorderFreshnessStatus(
+            healthy=False,
+            stale_seconds=None,
+            newest_parquet=None,
+            valid_day0_utc=None,
+            reason="recorder output directory does not exist",
+        )
+
+    parquet_files = sorted(root.rglob("*.parquet"))
+    if not parquet_files:
+        return RecorderFreshnessStatus(
+            healthy=False,
+            stale_seconds=None,
+            newest_parquet=None,
+            valid_day0_utc=None,
+            reason="no Parquet files recorded yet",
+        )
+
+    now_utc = _ensure_utc(now or datetime.now(UTC))
+    now_epoch = now_utc.timestamp()
+    newest_path = max(parquet_files, key=lambda p: p.stat().st_mtime)
+    stale_sec = max(0.0, now_epoch - newest_path.stat().st_mtime)
+
+    # Extract earliest YYYY-MM-DD partition date from recorded directory names
+    dates: list[str] = []
+    for pf in parquet_files:
+        for part in pf.parts:
+            if len(part) == 10 and part[4] == "-" and part[7] == "-":
+                dates.append(part)
+    day0 = min(dates) if dates else None
+
+    healthy = stale_sec <= max(1.0, float(max_stale_sec))
+    reason = (
+        f"fresh ({stale_sec:.1f}s <= {max_stale_sec:.0f}s)"
+        if healthy
+        else f"stale ({stale_sec:.1f}s > {max_stale_sec:.0f}s)"
+    )
+    return RecorderFreshnessStatus(
+        healthy=healthy,
+        stale_seconds=round(stale_sec, 2),
+        newest_parquet=str(newest_path),
+        valid_day0_utc=day0,
+        reason=reason,
+    )
